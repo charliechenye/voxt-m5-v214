@@ -1,3 +1,4 @@
+import CoreGraphics
 import Foundation
 
 let usage = """
@@ -9,6 +10,7 @@ usage:
                 [--dry-run [--write-audio-dir DIR]]
   e1-driver mem --app NAME --out PATH [--hz 10] [--seconds S]
   e1-driver list-devices
+  e1-driver preflight --device "BlackHole 2ch"
 """
 
 func fail(_ message: String, status: Int32 = 64) -> Never {
@@ -20,8 +22,9 @@ func runCommand(_ arguments: [String]) throws -> Int32 {
     let args = try Args(arguments,
                         options: ["--manifest", "--out", "--sink-socket", "--sink-log", "--key", "--modifiers",
                                   "--trigger", "--presses", "--press-ms", "--press-gap-ms", "--device",
-                                  "--deadline-base-s", "--settle-s", "--mem-app", "--mem-out", "--mem-hz", "--write-audio-dir"],
-                        flags: ["--dry-run"])
+                                  "--deadline-base-s", "--settle-s", "--mem-app", "--mem-out", "--mem-hz", "--write-audio-dir",
+                                  "--sink-pid", "--session-id", "--run-id", "--attempt", "--warmup-count", "--workspace-root"],
+                        flags: ["--dry-run", "--strict"])
     let trigger: Trigger
     switch args.string("--trigger") ?? "hold" {
     case "hold":
@@ -40,11 +43,32 @@ func runCommand(_ arguments: [String]) throws -> Int32 {
         throw E1Error("--trigger must be hold or toggle, not \(other)")
     }
     let dryRun = args.flag("--dry-run")
+    let strict = args.flag("--strict")
     if args.string("--write-audio-dir") != nil && !dryRun {
         throw E1Error("--write-audio-dir replaces playback and is only allowed with --dry-run")
     }
     if (args.string("--mem-app") == nil) != (args.string("--mem-out") == nil) {
         throw E1Error("--mem-app and --mem-out go together")
+    }
+    if strict {
+        guard !dryRun, args.string("--write-audio-dir") == nil, args.string("--mem-app") == nil,
+              args.string("--mem-out") == nil, args.string("--modifiers") == nil else {
+            throw E1Error("strict Typeless runs do not accept dry-run, memory, audio export, or modifier options")
+        }
+        guard ["fn", "right_option", "right_command", "right_control"].contains(args.string("--key") ?? "") else {
+            throw E1Error("strict key must be fn, right_option, right_command, or right_control")
+        }
+        guard args.string("--sink-pid") != nil, args.string("--session-id") != nil,
+              args.string("--run-id") != nil, args.string("--attempt") != nil,
+              args.string("--workspace-root") != nil else {
+            throw E1Error("strict run needs sink PID, session ID, run ID, attempt, and workspace root")
+        }
+        if case .toggle(let presses, let holdMs, _) = trigger, (presses != 1 || holdMs != 40) {
+            throw E1Error("strict toggle is fixed to one 40 ms press")
+        }
+        if args.string("--device") != nil && args.string("--device") != "BlackHole 2ch" {
+            throw E1Error("strict runs always use BlackHole 2ch")
+        }
     }
     let settleSeconds = try args.double("--settle-s", default: 0)
     // A row whose last change came within stillWritingSeconds of its end is a timeout,
@@ -66,8 +90,28 @@ func runCommand(_ arguments: [String]) throws -> Int32 {
         writeAudioDir: args.string("--write-audio-dir"),
         memApp: args.string("--mem-app"),
         memOut: args.string("--mem-out"),
-        memHz: try args.double("--mem-hz", default: 10))
+        memHz: try args.double("--mem-hz", default: 10),
+        strict: strict,
+        sinkPID: try args.int("--sink-pid", default: 0),
+        sessionID: args.string("--session-id") ?? "",
+        runID: args.string("--run-id") ?? "",
+        attempt: try args.int("--attempt", default: 1),
+        warmupCount: try args.int("--warmup-count", default: 0),
+        workspaceRoot: args.string("--workspace-root") ?? "")
     return try Runner(options: options).run()
+}
+
+func preflightCommand(_ arguments: [String]) throws -> Int32 {
+    let args = try Args(arguments, options: ["--device"], flags: [])
+    guard try args.required("--device") == "BlackHole 2ch" else {
+        throw E1Error("preflight device must be BlackHole 2ch")
+    }
+    _ = try AudioDevices.requireBlackHole()
+    guard CGPreflightPostEventAccess() else {
+        throw E1Error("keyboard event permission is missing; enable the native Terminal app under System Settings > Privacy & Security > Accessibility")
+    }
+    FileHandle.standardOutput.write(Data("preflight OK: BlackHole 2ch and post-event access\n".utf8))
+    return 0
 }
 
 func memCommand(_ arguments: [String]) throws -> Int32 {
@@ -116,6 +160,7 @@ do {
     let rest = Array(arguments.dropFirst())
     switch command {
     case "run": exit(try runCommand(rest))
+    case "preflight": exit(try preflightCommand(rest))
     case "mem": exit(try memCommand(rest))
     case "list-devices": exit(try listDevicesCommand())
     default: fail(usage)

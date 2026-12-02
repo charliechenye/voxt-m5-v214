@@ -12,10 +12,8 @@ turn it off on the same build. SYSTEMS play the 150 AASR-Bench utterances of the
 test sample (aasr-test.jsonl), LONG the long dictations of long_dictation.py, and
 OTHER the other dictation apps, set up by hand: VoiceInk with its enhancement by
 the local Qwen3-4B (part 1) and without it (part 2), Wispr Flow and macOS's own
-Dictation on the 150 utterances, and Wispr Flow on the long dictations. Part 6
-runs Typeless on the 150 utterances, with its shortcut set to hold fn as Wispr
-Flow's; the operator quits Wispr Flow first, since the part's plan quits only
-the apps it runs.
+Dictation on the 150 utterances, and Wispr Flow on the long dictations. Typeless
+Part 6 is dispatched to the standalone runner below before legacy setup or runs.
 Dictation keeps one language until it is changed by hand, so its English block
 runs in part 1 and its Mandarin block in part 2, each after the operator sets
 that language; VoiceInk's enhancement is switched by hand between the parts
@@ -73,8 +71,6 @@ import time
 import urllib.parse
 import urllib.request
 from zipfile import ZipFile, ZIP_DEFLATED
-
-from m5 import RESULT_FIELDS, installed_revisions, keep, local_json, query, read_rows, voxt_settings
 
 HERE = Path(__file__).resolve().parent
 E1 = HERE.parent
@@ -148,7 +144,6 @@ OTHER = {
     "v214-macos-dictation": ("main", None, {"app": str(DICTATION_IM), "family": "system", "key": "left_control",
                                             "trigger": "toggle", "presses": 2, "press_gap_ms": 150}),
     "v214-long-wispr-flow": ("long", "wispr-flow", {"key": "fn"}),
-    "v214-typeless": ("main", "wispr-flow", {"app": "/Applications/Typeless.app", "key": "fn"}),
 }
 SETS = {"main": SYSTEMS, "long": LONG}
 # (set, system, block) in the order they run.
@@ -172,7 +167,6 @@ PARTS = {
           ("main", "v214-macos-dictation", "zh")],
     3: [("main", "v214-live-glm-5.3-flash", "en"), ("main", "v214-live-gemma-4-31b", "en"),
         ("main", "v214-live-gemma-4-31b", "zh"), ("main", "v214-live-glm-5.3-flash", "zh")],
-    6: [("main", "v214-typeless", "en"), ("main", "v214-typeless", "zh")],
 }
 # Utterances of each pilot cell (run_cells.py warms up on the same ones first); the
 # long pilot plays the first round's 20 to 120 s dictations of one live system.
@@ -425,7 +419,8 @@ def run_one(root, kind, system, block, pilot):
     finally:
         end = now_ms()
         append_jsonl(cell / "windows.jsonl", [{"start_ms": start, "end_ms": end}])
-        append_jsonl(cell / "voxt-log.jsonl", voxt_log(start, end))
+        if system in SETS[kind]:
+            append_jsonl(cell / "voxt-log.jsonl", voxt_log(start, end))
     return code == 0
 
 
@@ -786,6 +781,21 @@ def pack(root, part):
 
 
 if __name__ == "__main__":
+    argv = sys.argv[1:]
+    if argv and argv[0] in {"prepare", "smoke", "pilot", "llmcheck", "run", "pack"}:
+        part6 = "--part=6" in argv or any(
+            value == "6" and index > 0 and argv[index - 1] == "--part"
+            for index, value in enumerate(argv)
+        )
+        if part6:
+            if len(argv) < 2:
+                raise SystemExit("a work directory is required")
+            forwarded = [value for value in argv if value not in ("--part", "6", "--part=6")]
+            raise SystemExit(subprocess.run([sys.executable, "-B", str(HERE / "typeless.py"), *forwarded],
+                                            cwd=E1).returncode)
+
+    from m5 import RESULT_FIELDS, installed_revisions, keep, local_json, query, read_rows, voxt_settings
+
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("action", choices=["prepare", "pilot", "llmcheck", "run", "pack"])
     parser.add_argument("workdir", type=Path)

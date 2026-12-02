@@ -1,4 +1,5 @@
 import AppKit
+import Darwin
 
 // e1-sink: one plain-text field that records every change of its contents.
 //
@@ -18,12 +19,13 @@ import AppKit
 //   focus           -> ok key=<0|1>       activates the app and focuses the field
 //   quit            -> ok
 
-let usage = "usage: e1-sink --log PATH --socket PATH [--no-activate]"
+let usage = "usage: e1-sink --log PATH --socket PATH [--no-activate] [--strict]"
 
 struct SinkOptions {
     var logPath = ""
     var socketPath = ""
     var activate = true
+    var strict = false
 }
 
 func parseOptions() -> SinkOptions {
@@ -34,6 +36,7 @@ func parseOptions() -> SinkOptions {
         case "--log": options.logPath = args.next() ?? ""
         case "--socket": options.socketPath = args.next() ?? ""
         case "--no-activate": options.activate = false
+        case "--strict": options.strict = true
         default:
             FileHandle.standardError.write(Data("unknown argument \(arg)\n\(usage)\n".utf8))
             exit(64)
@@ -52,10 +55,12 @@ final class SinkController: NSObject, NSApplicationDelegate, NSWindowDelegate, N
     private var window: NSWindow!
     private var textView: NSTextView!
     private var clearing = false
+    private var usedInitialFocus = false
+    private var createdSocketIdentity: (dev: dev_t, ino: ino_t)?
 
     init(options: SinkOptions) throws {
         self.options = options
-        log = try LineAppender(path: options.logPath)
+        log = try LineAppender(path: options.logPath, strict: options.strict)
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -81,11 +86,18 @@ final class SinkController: NSObject, NSApplicationDelegate, NSWindowDelegate, N
         _ = removeSocket()
     }
 
-    /// Deletes the file at --socket when it is a socket; false when something else is there.
+    func applicationDidResignActive(_ notification: Notification) {
+        log.append(["event": "focus", "key": false, "t_mach_continuous_ns": MachClock.now()])
+    }
+
+    /// Deletes only the socket this process created, identified by its inode.
     private func removeSocket() -> Bool {
         var info = stat()
         if lstat(options.socketPath, &info) != 0 { return true }
-        guard (info.st_mode & S_IFMT) == S_IFSOCK else { return false }
+        guard (info.st_mode & S_IFMT) == S_IFSOCK,
+              let createdSocketIdentity,
+              info.st_dev == createdSocketIdentity.dev,
+              info.st_ino == createdSocketIdentity.ino else { return false }
         unlink(options.socketPath)
         return true
     }
@@ -170,9 +182,27 @@ final class SinkController: NSObject, NSApplicationDelegate, NSWindowDelegate, N
 
     /// Runs on the main thread.
     private func handle(_ line: String) -> String {
+        if options.strict && (line.contains("\r") || line.utf8.count > 4096) {
+            return "err command too long"
+        }
         let parts = line.split(separator: " ", maxSplits: 1, omittingEmptySubsequences: false)
         let command = parts.first.map(String.init) ?? ""
         let argument = parts.count > 1 ? String(parts[1]) : ""
+        if options.strict {
+            let sample = #"[A-Za-z0-9_.:-]{1,128}"#
+            if command == "clear" && argument.range(of: "^" + sample + "$", options: .regularExpression) == nil {
+                return "err invalid sample label"
+            }
+            if command == "mark" && argument.range(of: "^" + sample + #"(?: (?:keyup|end))?$"#, options: .regularExpression) == nil {
+                return "err invalid mark label"
+            }
+            if ["ping", "status", "focus", "quit"].contains(command) && !argument.isEmpty {
+                return "err command takes no argument"
+            }
+            if !["ping", "clear", "mark", "status", "focus", "quit"].contains(command) {
+                return "err command disabled in strict mode"
+            }
+        }
         switch command {
         case "ping":
             return "ok \(getpid())"
@@ -195,7 +225,11 @@ final class SinkController: NSObject, NSApplicationDelegate, NSWindowDelegate, N
             return "ok"
         case "text":
             return "ok " + JSONLine.quote(textView.string)
+        case "status":
+            return "ok key=\(isFocused() ? 1 : 0)"
         case "focus":
+            if options.strict && usedInitialFocus { return "err initial focus already used" }
+            usedInitialFocus = true
             NSApp.activate(ignoringOtherApps: true)
             window.makeKeyAndOrderFront(nil)
             window.makeFirstResponder(textView)
@@ -209,7 +243,28 @@ final class SinkController: NSObject, NSApplicationDelegate, NSWindowDelegate, N
     }
 
     private func startServer() throws {
-        guard removeSocket() else { throw E1Error("\(options.socketPath) exists and is not a socket") }
+        var existing = stat()
+        if lstat(options.socketPath, &existing) == 0 {
+            if options.strict {
+                throw E1Error("refusing existing socket path: \(options.socketPath)")
+            }
+            guard (existing.st_mode & S_IFMT) == S_IFSOCK else {
+                throw E1Error("\(options.socketPath) exists and is not a socket")
+            }
+            guard unlink(options.socketPath) == 0 else {
+                throw E1Error("cannot remove stale legacy socket: \(String(cString: strerror(errno)))")
+            }
+        } else if errno != ENOENT {
+            throw E1Error("cannot inspect socket path: \(String(cString: strerror(errno)))")
+        }
+        if options.strict {
+            let parent = (options.socketPath as NSString).deletingLastPathComponent
+            var parentInfo = stat()
+            guard lstat(parent, &parentInfo) == 0, (parentInfo.st_mode & S_IFMT) == S_IFDIR,
+                  parentInfo.st_uid == getuid(), (parentInfo.st_mode & 0o077) == 0 else {
+                throw E1Error("strict socket parent must be a private directory owned by this user")
+            }
+        }
         var address = try unixAddress(options.socketPath)
         let fd = socket(AF_UNIX, SOCK_STREAM, 0)
         guard fd >= 0 else { throw E1Error("socket: \(String(cString: strerror(errno)))") }
@@ -217,6 +272,16 @@ final class SinkController: NSObject, NSApplicationDelegate, NSWindowDelegate, N
             $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size)) }
         }
         guard bound == 0 else { throw E1Error("bind \(options.socketPath): \(String(cString: strerror(errno)))") }
+        var created = stat()
+        guard lstat(options.socketPath, &created) == 0, (created.st_mode & S_IFMT) == S_IFSOCK else {
+            close(fd)
+            throw E1Error("could not verify created Unix socket")
+        }
+        createdSocketIdentity = (created.st_dev, created.st_ino)
+        if options.strict && chmod(options.socketPath, 0o600) != 0 {
+            close(fd)
+            throw E1Error("cannot set socket permissions: \(String(cString: strerror(errno)))")
+        }
         guard listen(fd, 8) == 0 else { throw E1Error("listen: \(String(cString: strerror(errno)))") }
         Thread { [weak self] in
             while true {
@@ -232,7 +297,12 @@ final class SinkController: NSObject, NSApplicationDelegate, NSWindowDelegate, N
 
     private func serve(_ client: Int32) {
         defer { close(client) }
-        let reader = LineReader(fd: client)
+        if options.strict { setSocketTimeouts(client) }
+        if options.strict {
+            var euid = uid_t(0), egid = gid_t(0)
+            guard getpeereid(client, &euid, &egid) == 0, euid == getuid() else { return }
+        }
+        let reader = LineReader(fd: client, maxLineBytes: options.strict ? 4096 : Int.max)
         while let line = reader.next() {
             let reply = DispatchQueue.main.sync { handle(line) }
             if !writeAll(fd: client, reply + "\n") { return }

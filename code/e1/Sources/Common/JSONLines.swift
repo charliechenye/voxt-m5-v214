@@ -32,9 +32,24 @@ final class LineAppender {
     private let fd: Int32
     private let lock = NSLock()
 
-    init(path: String) throws {
-        fd = open(path, O_WRONLY | O_CREAT | O_APPEND, 0o644)
+    init(path: String, strict: Bool = false) throws {
+        if strict {
+            var info = stat()
+            if lstat(path, &info) == 0 && (info.st_mode & S_IFMT) != S_IFREG {
+                throw E1Error("strict log path is not a regular file: \(path)")
+            }
+        }
+        let flags = O_WRONLY | O_CREAT | O_APPEND | (strict ? O_NOFOLLOW : 0)
+        fd = open(path, flags, strict ? 0o600 : 0o644)
         guard fd >= 0 else { throw E1Error("cannot open \(path): \(String(cString: strerror(errno)))") }
+        if strict {
+            var info = stat()
+            guard fstat(fd, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG else {
+                close(fd)
+                throw E1Error("strict log path is not a regular file: \(path)")
+            }
+            _ = fchmod(fd, 0o600)
+        }
     }
 
     deinit { close(fd) }
@@ -62,22 +77,46 @@ final class LineAppender {
 final class LineTail {
     private let handle: FileHandle
     private var pending = Data()
+    private let maxLineBytes: Int
+    private(set) var overflowed = false
 
     /// Starts at the current end of the file, so lines written before this
     /// object existed are never returned.
-    init(path: String) throws {
-        guard let handle = FileHandle(forReadingAtPath: path) else { throw E1Error("cannot read \(path)") }
+    init(path: String, strict: Bool = false, maxLineBytes: Int = Int.max) throws {
+        if strict {
+            var info = stat()
+            guard lstat(path, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG else {
+                throw E1Error("strict event log is not a regular file: \(path)")
+            }
+        }
+        let fd = open(path, O_RDONLY | (strict ? O_NOFOLLOW : 0))
+        guard fd >= 0 else { throw E1Error("cannot read \(path): \(String(cString: strerror(errno)))") }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
         self.handle = handle
+        self.maxLineBytes = maxLineBytes
         handle.seekToEndOfFile()
     }
 
     func readNew() -> [[String: Any]] {
-        pending.append(handle.readDataToEndOfFile())
         var objects: [[String: Any]] = []
-        while let newline = pending.firstIndex(of: 0x0A) {
-            let line = pending[pending.startIndex..<newline]
-            pending.removeSubrange(pending.startIndex...newline)
-            if let object = JSONLine.decode(Data(line)) { objects.append(object) }
+        while true {
+            let chunk = handle.readData(ofLength: 64 * 1024)
+            if chunk.isEmpty { break }
+            pending.append(chunk)
+            while let newline = pending.firstIndex(of: 0x0A) {
+                let line = pending[pending.startIndex..<newline]
+                pending.removeSubrange(pending.startIndex...newline)
+                if line.count > maxLineBytes {
+                    overflowed = true
+                } else if let object = JSONLine.decode(Data(line)) {
+                    objects.append(object)
+                }
+            }
+            if pending.count > maxLineBytes {
+                overflowed = true
+                pending.removeAll(keepingCapacity: false)
+                break
+            }
         }
         return objects
     }

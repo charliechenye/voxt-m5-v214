@@ -1,80 +1,69 @@
-# Typeless 测试说明
+# Typeless Part 6
 
-感谢您帮忙测 Typeless。这组结果用在 Voxt 的 NAACL 2027 System Demonstrations 论文里，和 Wispr Flow 等听写产品放在同一张表里比较：同一批公开测试录音，测 Typeless 从松开快捷键到文字写完要等多久，以及它写出的文字。
+This runner measures time from the configured Typeless stop gesture to the last text change in a dedicated E1 Sink window. It replays the fixed AASR-Bench sample: 150 public clips, 67 English and 83 Mandarin. The existing audio playback, channel handling, 1.5 second lead-in, 0.5 second tail, MachClock timestamps, and score normalization are retained.
 
-- **录音**：AASR-Bench 公开数据集里的 150 段，英文 67 段、普通话 83 段，共 38.1 分钟。脚本自动下载，并按数据集的校验和核对。
-- **怎么测**：脚本把录音通过虚拟麦克风实时播给 Typeless，替您按住 fn 说话，再记录一个专用文本窗口（E1 Sink）里每次文字变化的时间。写作质量的评分由我们收到结果后统一做。
-- **用时**：全程约 1.5 小时。其中正式跑约 65 分钟，这段时间脚本在模拟按键，这台 Mac 不能用，最好找一段不用电脑的时间跑。
-- **回传内容**：结果包里只有 Typeless 写出的文字、计时、应用版本和机器型号，没有音频，也没有您的个人信息。
+Part 6 uses a separate v2 work area at `$W6/v2`. It does not inspect Typeless preferences, history, dictionary, cache, or logs. Parts 1–3 keep their legacy runner.
 
-## 需要的环境
+## Before running
 
-- Apple 芯片的 Mac，macOS 13 或更新。
-- Typeless 的 macOS 版，已登录，套餐是 Pro。
-- Xcode 命令行工具，里面有 Python 3 和编译脚本要用的 Swift。终端里运行 `xcode-select -p` 能打印出路径就是已经装好；没装的话运行 `xcode-select --install`。
-- 虚拟声卡 BlackHole 2ch：`brew install blackhole-2ch`，或者从 <https://existential.audio/blackhole/> 下载安装包，安装时要输入开机密码。装好后，“系统设置 → 声音 → 输入”里能看到 BlackHole 2ch。
+1. Install and sign in to Typeless Pro. Confirm the account plan and enabled languages yourself.
+2. In Typeless, manually select one supported shortcut key and its `hold` or `toggle` mode. The example below assumes `fn` held down. The runner will not guess or try alternate shortcuts. Toggle uses one 40 ms press.
+3. In macOS Keyboard settings, set the 🌐/Fn key action to **Do Nothing**. In Sound settings, set the system default input to **BlackHole 2ch**. In Typeless, select System Default or BlackHole 2ch as its microphone.
+4. Allow the native Terminal app running the command under **System Settings → Privacy & Security → Accessibility**. `prepare` only checks this permission; it does not request or change it. The runner never opens a microphone.
+5. Quit other dictation apps yourself. Do not use the Mac during playback. Keep the E1 Sink window in front and use a blank dedicated Sink window.
+6. Note the account plan, Typeless languages and input, personal dictionary and writing style state, Wi-Fi or Ethernet, VPN state, and rough region. Unknown values can stay `unknown`.
 
-## 开始前的设置
+The runner checks the fixed Typeless app bundle, BlackHole channels/default input, Accessibility post-event access, and compiles a clean local driver before downloading data. It does not launch, quit, or reset Typeless, change system settings, request permissions, or install software. If Typeless needs to be reset, do it by hand.
 
-1. **Typeless**
-   - 快捷键设成按住 fn 说话。如果 fn 设不了，换一个能按住的键，告诉我是哪个键，我改一下脚本。
-   - 麦克风选“系统默认”或 BlackHole 2ch。
-   - 语言里要有英语和中文（普通话）。
-   - 其余保持默认。如果账号里有个人词典、自定义语气或写作风格，测试期间方便的话先关掉；不方便的话，告诉我开着哪些，我们在论文里注明。
-2. **键盘**：系统设置 → 键盘，“按下 🌐 键时”选“不执行任何操作”，免得按 fn 时弹出表情或系统听写。
-3. **声音**：系统设置 → 声音 → 输入，选 BlackHole 2ch。
-4. **辅助功能**：系统设置 → 隐私与安全性 → 辅助功能，打开“终端”（用 iTerm 的话打开 iTerm）。脚本要靠它模拟按住 fn。
-5. **退出别的听写软件**：Wispr Flow、Voxt、VoiceInk 这类会响应 fn 或快捷键的软件都先退出。
-6. **电源和网络**：插上电源；网络用平时的就行，记一下是 Wi-Fi 还是有线、有没有开 VPN。
+## Run in order
 
-## 第一步：解压、准备和试跑（约 15 分钟）
-
-把收到的 `voxt-m5-v214-runner.zip` 放在“下载”文件夹，打开终端，依次运行：
+From a native Terminal window in the checkout:
 
 ```bash
-mkdir -p "$HOME/code" && cd "$HOME/code"
-unzip -o "$HOME/Downloads/voxt-m5-v214-runner.zip"
-cd "$HOME/code/voxt-m5-v214/code/e1"
-export W6="$HOME/code/typeless-run"
-python3 hardware/v214.py prepare "$W6" --part 6
-caffeinate -dimsu python3 hardware/v214.py pilot "$W6" --part 6
-python3 hardware/v214.py llmcheck "$W6" --part 6
+cd "$HOME/code/voxt-m5-v214/code/e1" &&
+export W6="$HOME/code/typeless-run" &&
+python3 -B hardware/typeless.py prepare "$W6" --key fn --trigger hold &&
+caffeinate -dimsu python3 -B hardware/typeless.py smoke "$W6" --lang en &&
+caffeinate -dimsu python3 -B hardware/typeless.py pilot "$W6" &&
+python3 -B hardware/typeless.py llmcheck "$W6"
 ```
 
-- **prepare**：先编译回放驱动和 E1 Sink 窗口，再下载 150 段录音并核对，应打印 `wrote 150 rows … 38.1 minutes of audio`，最后一行是 `plan OK`，上面一行写着 Typeless 的版本号。下载连不上 huggingface.co 时，先运行 `export HF_ENDPOINT=https://hf-mirror.com` 再重跑 prepare，脚本照样核对校验和。报 `Typeless.app is not an app` 是 Typeless 不在“应用程序”文件夹里；报 `the system default input is … not BlackHole 2ch` 是系统输入还没选 BlackHole 2ch。改好后重跑 prepare 即可。
-- **pilot**（试跑）：会弹出 E1 Sink 窗口，用 2 段英文录音先热身一遍、再正式试一遍。结果表里 `v214-typeless-en` 一行应是 `2/2`。
-- **llmcheck**：应打印 `v214-typeless (other, version …): 2 of 2 dictations written`，最后一行是 `OK`。
+`prepare` downloads the fixed sample and selects 16 deterministic pilot clips from the same pinned dataset revision. It writes the plan and all new protocol files under `$W6/v2`; the public audio cache remains under `$W6/audio`. An existing workspace must be private and owned by you. Do not reuse it after changing the shortcut, app, runner, sample, or protocol; choose a new `$W6` instead.
 
-如果不是这样，请检查 Typeless 有没有登录、手动按住 fn 能不能说话、系统输入是不是 BlackHole 2ch、Wispr Flow 之类有没有退出。改好后删掉试跑目录再试：
+The command accepts manual declaration flags: `--account-plan`, `--languages`, `--typeless-input`, `--personal-dictionary`, `--writing-style`, `--network-type`, `--vpn`, and `--region`. Set them only from what you checked by hand; their default is `unknown`. In the full source checkout, `hardware/v214.py ACTION W --part 6` dispatches to this same runner. The standalone form above also works in the source-only package.
+
+`smoke` plays one shortest pilot clip for the chosen language once. It is only a wiring check, not a scored result or pilot pass. Each smoke session asks you to confirm that Typeless is idle; after an interrupted or failed session, reset Typeless manually before confirming.
+
+`pilot` measures both languages. Each language session asks you to confirm that Typeless is idle, then uses three independent warm-ups followed by five scored clips, with a 15 second settle window. It stops on a failed warm-up, empty output, timeout, focus loss, routing change, or driver fault. It does not automatically retry. After an interrupted or failed session, reset Typeless manually before confirming again.
+
+Read the `llmcheck` output and compare every pilot transcript with its public reference. The command checks the complete bilingual pilot, required timing fields, focus and contamination flags, and replays 3, 5, and 10 second settle rules against the 15 second event sequence. It applies no arbitrary WER pass threshold. Language hints are prompts for manual review, not proof of transcript quality.
+
+Only after `llmcheck` prints `PASS` and you have reviewed the text, start the full run:
 
 ```bash
-rm -rf "$W6/pilot"
-caffeinate -dimsu python3 hardware/v214.py pilot "$W6" --part 6
-python3 hardware/v214.py llmcheck "$W6" --part 6
+caffeinate -dimsu python3 -B hardware/typeless.py run "$W6" --confirm-pilot
 ```
 
-## 第二步：正式跑和打包（约 65 分钟）
+Each language gets three warm-ups before its scored clips. The full settle is 3 seconds; the deadline remains 60 seconds plus the source WAV duration after stop. A product empty/timeout is recorded and the session stops. To continue after any stop, manually reset Typeless and confirm it is idle when prompted, then run:
 
 ```bash
-caffeinate -dimsu python3 hardware/v214.py run "$W6" --part 6 &&
-python3 hardware/v214.py pack "$W6" --part 6 && open -R "$W6/other-apps-part6-results.zip"
+caffeinate -dimsu python3 -B hardware/typeless.py run "$W6" --confirm-pilot --resume
 ```
 
-英文 67 段、普通话 83 段各跑一遍，每种语言先热身 3 段。跑的时候请不要动键盘鼠标，E1 Sink 窗口留在最前面。中途要停就按 Ctrl-C。之后重新打开终端时，先 `cd "$HOME/code/voxt-m5-v214/code/e1"`、`export W6="$HOME/code/typeless-run"`，再运行同一条命令，会从停下的地方接着跑。
+Resume retains measured empty/timeout outcomes and runs only unattempted IDs plus invalid measurement IDs. It does not retry a product failure for a faster answer. A Ctrl-C or SIGTERM releases only keys the driver itself posted, stops playback, and cleans up its own Sink process. SIGKILL cannot guarantee that cleanup. If a toggle session is interrupted, manually stop any recording before continuing.
 
-跑完后 Finder 会选中 `other-apps-part6-results.zip`，把它发回给我就好。另外麻烦告诉我三件事：
+After the run has one valid outcome for every fixed ID:
 
-- 网络是 Wi-Fi 还是有线，有没有开 VPN，大致在国内还是海外；
-- 中途有没有掉线或换过网络；
-- 有没有改过 Typeless 的设置，比如个人词典、语气。
+```bash
+python3 -B hardware/typeless.py pack "$W6"
+```
 
-## 跑完以后
+The local result package is `$W6/v2/other-apps-part6-results.zip`. Inspect the text and archive before sharing it. Product empty/timeout outcomes may be included with honest coverage statistics; incomplete runs and IDs awaiting an invalid-attempt rerun are rejected. The runner does not upload results. Full-run duration depends on audio lengths and Typeless response time; no fixed completion time is promised.
 
-- 系统输入切回原来的麦克风。
-- 这 150 段会出现在 Typeless 的历史记录里，可以删掉。
-- 辅助功能里给终端的权限可以关掉。
-- `$HOME/code/voxt-m5-v214` 和 `$HOME/code/typeless-run` 两个文件夹可以删掉。
+## Data and privacy
 
-## 出问题时
+The AASR-Bench dataset does not include a license in this checkout. This runner does not redistribute audio. Researchers must verify permission for publication or sharing separately. SHA-256 values are checked against metadata from the same pinned dataset revision; this is not an independent signature verification.
 
-把终端里报错的那几行截图发给我，再附上那一格的 `driver.log`：试跑在 `$W6/pilot/v214-typeless-en/driver.log`，正式跑在 `$W6/main/v214-typeless-en/` 或 `$W6/main/v214-typeless-zh/` 下。
+Raw Sink text-change logs stay in the private local attempt directory. The result ZIP is rebuilt from an explicit field allowlist and excludes raw logs, argv, absolute paths, audio, device IDs, app history, environment variables, and unfiltered error strings. A Sink cannot tell whether text in its own text box came from Typeless or a person. Typeless output could also contain unexpected private text, so use a blank dedicated Sink and manually inspect the final text and ZIP. The runner cannot prevent Typeless itself from uploading test audio or context to its service.
+
+Afterward, switch the system input back yourself and decide whether to remove your experiment directory or revoke Terminal Accessibility access. Typeless history is not read or deleted automatically.

@@ -5,6 +5,8 @@ block. For each cell: quit every app under test, configure the system, launch
 it, start a fresh e1-sink, play three warm-up segments that are not scored, then
 measure the block with e1-driver. A driver fault ends the driver with exit code
 2; the cell is resumed (finished segments are skipped) up to MAX_RESUMES times.
+Only driver faults (exit 2) are retried. Configuration and setup errors (exit 1),
+operator interference, measurement failures and user cancellation stop the cell.
 Finished cells are skipped, so the whole plan can be started again after an
 interruption. --check validates the plan and this Mac without pressing a key;
 --pilot N runs only the first cell of each system on its first N segments, to
@@ -190,15 +192,18 @@ def drive(
 def drive_until_done(
     plan: dict, system: dict, cell_dir: Path, manifest: Path, out: Path, sink_log: Path
 ) -> bool:
-    """Runs the driver on manifest, resuming after a fault up to MAX_RESUMES times;
-    true once every segment has a fault-free row in out."""
+    """Retry bounded driver faults only; never blindly rerun a setup failure."""
     for attempt in range(MAX_RESUMES + 1):
         code = drive(plan, system, cell_dir, manifest, out, sink_log)
         if code == 0:
             return True
-        log(
-            f"{cell_dir.name}: driver exit {code} on {manifest.name}, resume {attempt + 1}"
-        )
+        if code != 2:
+            log(f"{cell_dir.name}: driver exit {code} on {manifest.name}; stopping without retry")
+            return False
+        if attempt == MAX_RESUMES:
+            log(f"{cell_dir.name}: driver exit 2 on {manifest.name}; retry limit reached")
+            return False
+        log(f"{cell_dir.name}: driver exit 2 on {manifest.name}, resume {attempt + 1}")
         run(["open", "-b", "local.e1.sink"])
         time.sleep(2)
     return False

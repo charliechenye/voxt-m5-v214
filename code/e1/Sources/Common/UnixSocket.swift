@@ -21,18 +21,21 @@ func unixAddress(_ path: String) throws -> sockaddr_un {
 /// Reads newline-terminated lines from a socket descriptor.
 final class LineReader {
     private let fd: Int32
+    private let maxLineBytes: Int
     private var buffer: [UInt8] = []
 
-    init(fd: Int32) { self.fd = fd }
+    init(fd: Int32, maxLineBytes: Int = Int.max) { self.fd = fd; self.maxLineBytes = maxLineBytes }
 
     /// The next line without its newline, or nil at end of stream.
     func next() -> String? {
         while true {
             if let newline = buffer.firstIndex(of: 0x0A) {
+                if newline > maxLineBytes { return nil }
                 let line = String(decoding: buffer[..<newline], as: UTF8.self)
                 buffer.removeSubrange(...newline)
                 return line
             }
+            if buffer.count > maxLineBytes { return nil }
             var chunk = [UInt8](repeating: 0, count: 4096)
             let n = read(fd, &chunk, chunk.count)
             if n < 0 && errno == EINTR { continue }
@@ -40,6 +43,12 @@ final class LineReader {
             buffer.append(contentsOf: chunk[..<n])
         }
     }
+}
+
+func setSocketTimeouts(_ fd: Int32, seconds: Int = 2) {
+    var timeout = timeval(tv_sec: seconds, tv_usec: 0)
+    _ = setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
+    _ = setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
 }
 
 func writeAll(fd: Int32, _ text: String) -> Bool {

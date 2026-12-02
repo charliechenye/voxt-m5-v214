@@ -52,6 +52,26 @@ enum AudioDevices {
         return device
     }
 
+    /// The one named BlackHole device with both input and output channels.
+    static func requireBlackHole() throws -> AudioDevice {
+        let matches = try all().filter { $0.name == "BlackHole 2ch" }
+        guard matches.count == 1, let device = matches.first else {
+            throw E1Error("BlackHole 2ch must be installed exactly once")
+        }
+        guard device.inputChannels > 0, device.outputChannels > 0 else {
+            throw E1Error("BlackHole 2ch must expose both input and output channels")
+        }
+        guard defaultDevice(input: true) == device.id else {
+            throw E1Error("the system default input must be BlackHole 2ch")
+        }
+        return device
+    }
+
+    /// Runtime check that the system default input remains the selected BlackHole.
+    static func defaultInputIs(_ deviceID: AudioDeviceID) -> Bool {
+        defaultDevice(input: true) == deviceID
+    }
+
     private static func string(_ id: AudioDeviceID, _ selector: AudioObjectPropertySelector) -> String {
         var addr = address(selector)
         var value: Unmanaged<CFString>?
@@ -166,12 +186,16 @@ final class AudioPlayer {
     /// Plays `buffer` starting 50 ms from now and returns once the device has played
     /// it back. `start` is the host time scheduled for the first frame and `end` the
     /// moment the played-back callback arrived, both in continuous nanoseconds.
-    func play(_ buffer: AVAudioPCMBuffer) throws -> (start: UInt64, end: UInt64) {
+    func play(_ buffer: AVAudioPCMBuffer, check: (() throws -> Void)? = nil) throws -> (start: UInt64, end: UInt64) {
         if connectedFormat != buffer.format {
             engine.stop()
             engine.connect(node, to: engine.mainMixerNode, format: buffer.format)
             connectedFormat = buffer.format
             try engine.start()
+            guard boundDevice() == device.id else {
+                engine.stop()
+                throw E1Error("audio engine output is no longer bound to BlackHole 2ch")
+            }
             node.play()
         }
         let startHost = mach_absolute_time() + MachClock.ticks(nanoseconds: 50_000_000)
@@ -179,8 +203,22 @@ final class AudioPlayer {
         node.scheduleBuffer(buffer, at: AVAudioTime(hostTime: startHost), options: [],
                             completionCallbackType: .dataPlayedBack) { _ in done.signal() }
         let seconds = Double(buffer.frameLength) / buffer.format.sampleRate
-        guard done.wait(timeout: .now() + seconds + 5) == .success else {
-            throw E1Error("playback did not finish within \(seconds + 5) s")
+        let giveUp = DispatchTime.now() + seconds + 5
+        while true {
+            if done.wait(timeout: .now() + 0.05) == .success { break }
+            if let check {
+                do { try check() }
+                catch {
+                    node.stop()
+                    engine.stop()
+                    throw error
+                }
+            }
+            if DispatchTime.now() >= giveUp {
+                node.stop()
+                engine.stop()
+                throw E1Error("playback did not finish within \(seconds + 5) s")
+            }
         }
         return (MachClock.continuousNanoseconds(hostTime: startHost), MachClock.now())
     }

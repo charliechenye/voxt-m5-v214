@@ -1,4 +1,6 @@
 import CoreGraphics
+import CoreAudio
+import Darwin
 import Foundation
 
 /// Silence played before and after each wav.
@@ -41,25 +43,156 @@ struct RunOptions {
     var memApp: String?
     var memOut: String?
     var memHz: Double
+    var strict: Bool
+    var sinkPID: Int
+    var sessionID: String
+    var runID: String
+    var attempt: Int
+    var warmupCount: Int
+    var workspaceRoot: String
 }
 
 struct Segment {
     let id: String
     let wav: URL
     let lang: String
+    let phase: String
+    let sourceRecordID: String
+    let reference: String
 }
 
-func loadManifest(_ path: String) throws -> [Segment] {
+func strictPath(_ path: String, workspaceRoot: String, expectFile: Bool = true) throws -> URL {
+    let root = URL(fileURLWithPath: workspaceRoot).standardizedFileURL
+    let target = URL(fileURLWithPath: path).standardizedFileURL
+    guard target.path.hasPrefix(root.path + "/") else {
+        throw E1Error("strict path leaves the selected work directory")
+    }
+    var current = root
+    let components = target.path.dropFirst(root.path.count + 1).split(separator: "/")
+    for (index, component) in components.enumerated() {
+        current.appendPathComponent(String(component))
+        var info = stat()
+        let final = index == components.count - 1
+        let result = lstat(current.path, &info)
+        if result != 0 && final && !expectFile && errno == ENOENT { return target }
+        guard result == 0, (info.st_mode & S_IFMT) != S_IFLNK else {
+            throw E1Error("strict path is missing or contains a symlink")
+        }
+        if final && expectFile && (info.st_mode & S_IFMT) != S_IFREG {
+            throw E1Error("strict path is not a regular file")
+        }
+        if !final && (info.st_mode & S_IFMT) != S_IFDIR {
+            throw E1Error("strict path has a non-directory component")
+        }
+    }
+    return target
+}
+
+func loadManifest(_ path: String, strict: Bool = false, workspaceRoot: String = "") throws -> [Segment] {
+    if strict { _ = try strictPath(path, workspaceRoot: workspaceRoot) }
     let base = URL(fileURLWithPath: path).deletingLastPathComponent()
     var seen: Set<String> = []
     return try readJSONLines(path: path).enumerated().map { index, row in
         guard let id = row["id"] as? String, let wav = row["wav"] as? String, let lang = row["lang"] as? String else {
             throw E1Error("\(path):\(index + 1): needs string fields id, wav and lang")
         }
+        if strict {
+            let phase = row["phase"] as? String ?? ""
+            let sourceRecordID = row["source_record_id"] as? String ?? ""
+            guard id.range(of: #"^[A-Za-z0-9_.:-]{1,128}$"#, options: .regularExpression) != nil,
+                  !wav.hasPrefix("/"), !wav.contains("\\"), !wav.contains("%"),
+                  ["warmup", "scored"].contains(phase),
+                  sourceRecordID.range(of: #"^[A-Za-z0-9_.:-]{1,256}$"#, options: .regularExpression) != nil,
+                  row["reference"] as? String != nil, ["en", "zh"].contains(lang) else {
+                throw E1Error("strict manifest row has unsafe or missing fields")
+            }
+        }
         guard seen.insert(id).inserted else { throw E1Error("\(path): duplicate id \(id)") }
         let url = wav.hasPrefix("/") ? URL(fileURLWithPath: wav) : base.appendingPathComponent(wav)
+        if strict {
+            let safeURL = try strictPath(url.standardizedFileURL.path, workspaceRoot: workspaceRoot)
+            let rootPath = URL(fileURLWithPath: workspaceRoot).standardizedFileURL.path
+            let relative = safeURL.path.dropFirst(rootPath.count + 1).split(separator: "/")
+            guard relative.count >= 4,
+                  (0..<(relative.count - 2)).contains(where: {
+                      relative[$0] == "audio" && relative[$0 + 1] == "data" && relative[$0 + 2] == "audio"
+                  }),
+                  safeURL.pathExtension.lowercased() == "wav", safeURL.deletingPathExtension().lastPathComponent == id,
+                  let bytes = (try? FileManager.default.attributesOfItem(atPath: safeURL.path)[.size]) as? NSNumber,
+                  bytes.intValue >= 44, bytes.intValue <= 128 * 1024 * 1024 else {
+                throw E1Error("strict manifest WAV must be a bounded file in the fixed audio cache")
+            }
+            return Segment(id: id, wav: safeURL, lang: lang, phase: row["phase"] as! String,
+                           sourceRecordID: row["source_record_id"] as! String, reference: row["reference"] as! String)
+        }
         guard FileManager.default.fileExists(atPath: url.path) else { throw E1Error("\(path): \(id): no file \(url.path)") }
-        return Segment(id: id, wav: url, lang: lang)
+        return Segment(id: id, wav: url, lang: lang, phase: "scored", sourceRecordID: "", reference: "")
+    }
+}
+
+struct RunAbort: Error {
+    let status: Int32
+    let reason: String
+    let kind: String
+    let focusLost: Bool
+    let routeLost: Bool
+}
+
+/// Strict attempts are one file per session. Rewriting the private snapshot after
+/// each row lets a newly observed late write invalidate the preceding row safely.
+final class StrictResultWriter {
+    private let path: String
+    private(set) var rows: [[String: Any]] = []
+
+    init(path: String) throws {
+        var info = stat()
+        guard lstat(path, &info) != 0 && errno == ENOENT else {
+            throw E1Error("strict results file already exists; start a new session")
+        }
+        let fd = open(path, O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW, 0o600)
+        guard fd >= 0 else { throw E1Error("cannot create strict results file: \(String(cString: strerror(errno)))") }
+        close(fd)
+        self.path = path
+    }
+
+    func append(_ row: [String: Any]) throws {
+        rows.append(row)
+        try flush()
+    }
+
+    func markPreviousLate() throws {
+        guard !rows.isEmpty else { return }
+        rows[rows.count - 1]["late_write"] = true
+        rows[rows.count - 1]["late_mutation"] = true
+        try flush()
+    }
+
+    private func flush() throws {
+        let temp = "\(path).\(UUID().uuidString).tmp"
+        let fd = open(temp, O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW, 0o600)
+        guard fd >= 0 else { throw E1Error("cannot create strict result snapshot") }
+        defer {
+            close(fd)
+            unlink(temp)
+        }
+        for row in rows {
+            let data = JSONLine.encode(row)
+            try data.withUnsafeBytes { raw in
+                var offset = 0
+                while offset < raw.count {
+                    let n = write(fd, raw.baseAddress! + offset, raw.count - offset)
+                    if n < 0 && errno == EINTR { continue }
+                    guard n > 0 else { throw E1Error("cannot write strict result snapshot") }
+                    offset += n
+                }
+            }
+        }
+        guard fsync(fd) == 0 else { throw E1Error("cannot sync strict result snapshot") }
+        var current = stat()
+        guard lstat(path, &current) == 0, (current.st_mode & S_IFMT) == S_IFREG,
+              rename(temp, path) == 0 else {
+            throw E1Error("cannot atomically update strict result snapshot")
+        }
     }
 }
 
@@ -72,8 +205,12 @@ final class Runner {
     private var sampler: MemorySampler?
     private var out: LineAppender!
     private var meta: LineAppender!
+    private var strictOut: StrictResultWriter?
     private var previousID: String?
     private var dictationOpen = false
+    private var selectedDeviceID: AudioDeviceID?
+    private var lastDeviceCheck: UInt64 = 0
+    private var lastAbortStatus: Int32 = 0
 
     init(options: RunOptions) {
         self.options = options
@@ -81,27 +218,69 @@ final class Runner {
         formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.timeZone = TimeZone(identifier: "UTC")
         formatter.dateFormat = "yyyyMMdd'T'HHmmss'Z'"
-        runID = formatter.string(from: Date())
+        runID = options.strict ? options.runID : formatter.string(from: Date())
     }
 
-    /// Runs every manifest segment that has no fault-free row in the output file yet.
-    /// Returns the process exit status: 0 when all ran, 2 when a driver fault stopped the run.
+    /// Strict mode processes one private session only; legacy mode retains its old resume semantics.
     func run() throws -> Int32 {
-        let segments = try loadManifest(options.manifestPath)
-        let finished = try finishedIDs()
+        let segments = try loadManifest(options.manifestPath, strict: options.strict,
+                                        workspaceRoot: options.workspaceRoot)
+        if options.strict {
+            guard options.attempt > 0, options.warmupCount == 0 || options.warmupCount == 3,
+                  options.warmupCount <= segments.count,
+                  options.runID.range(of: #"^[A-Za-z0-9_.:-]{1,128}$"#, options: .regularExpression) != nil,
+                  UUID(uuidString: options.sessionID) != nil,
+                  options.settleSeconds == 3 || options.settleSeconds == 15,
+                  options.deadlineBaseSeconds == 15 || options.deadlineBaseSeconds == 60 else {
+                throw E1Error("strict session protocol fields are invalid")
+            }
+            for (index, segment) in segments.enumerated() {
+                let shouldWarm = index < options.warmupCount
+                guard segment.phase == (shouldWarm ? "warmup" : "scored") else {
+                    throw E1Error("strict manifest must put the configured warm-ups first")
+                }
+            }
+        }
+        let finished = options.strict ? Set<String>() : try finishedIDs()
         let todo = segments.filter { !finished.contains($0.id) }
 
-        sink = try SinkLink(socketPath: options.sinkSocket, logPath: options.sinkLog)
+        if options.strict {
+            _ = try strictPath(options.sinkLog, workspaceRoot: options.workspaceRoot)
+            let socket = URL(fileURLWithPath: options.sinkSocket).standardizedFileURL
+            let parent = socket.deletingLastPathComponent()
+            guard parent.path.hasPrefix("/tmp/e1-"), socket.lastPathComponent == "s" else {
+                throw E1Error("strict E1 Sink socket must be inside this runner's private /tmp/e1-* directory")
+            }
+            var parentInfo = stat(), socketInfo = stat()
+            guard lstat(parent.path, &parentInfo) == 0, (parentInfo.st_mode & S_IFMT) == S_IFDIR,
+                  parentInfo.st_uid == getuid(), (parentInfo.st_mode & 0o077) == 0,
+                  lstat(socket.path, &socketInfo) == 0, (socketInfo.st_mode & S_IFMT) == S_IFSOCK,
+                  socketInfo.st_uid == getuid(), (socketInfo.st_mode & 0o077) == 0 else {
+                throw E1Error("strict E1 Sink socket or its private directory has unsafe permissions")
+            }
+        }
+
+        sink = try SinkLink(socketPath: options.sinkSocket, logPath: options.sinkLog,
+                            strict: options.strict, expectedPID: options.strict ? Int32(options.sinkPID) : nil)
         try sink.send("ping")
+        if options.strict {
+            if try sink.send("status").hasSuffix("key=0") {
+                _ = try sink.send("focus")
+            }
+            guard try sink.send("status").hasSuffix("key=1") else {
+                throw E1Error("the new E1 Sink window did not receive initial focus")
+            }
+        }
 
         var device: AudioDevice?
         if options.writeAudioDir == nil {
-            let found = try AudioDevices.output(named: options.deviceName)
+            let found = options.strict ? try AudioDevices.requireBlackHole() : try AudioDevices.output(named: options.deviceName)
             if options.dryRun && !found.name.hasPrefix("BlackHole") {
                 throw E1Error("--dry-run plays only to a BlackHole device; use --write-audio-dir to write the audio to files")
             }
             player = try AudioPlayer(device: found)
             device = found
+            selectedDeviceID = found.id
         }
         if !options.dryRun {
             guard CGPreflightPostEventAccess() else {
@@ -109,16 +288,21 @@ final class Runner {
                               + "System Settings > Privacy & Security > Accessibility")
             }
             let poster = try HotkeyPoster(hotkey: options.hotkey)
-            installInterruptHandler(poster)
+            installInterruptHandler(poster, player: player)
             self.poster = poster
         }
-        if let app = options.memApp, let memOut = options.memOut {
+        if !options.strict, let app = options.memApp, let memOut = options.memOut {
             sampler = try MemorySampler(appName: app, hz: options.memHz, outPath: memOut)
         }
 
-        out = try LineAppender(path: options.outPath)
-        meta = try LineAppender(path: options.outPath + ".meta.jsonl")
-        meta.append(runMetadata(device: device, total: segments.count, todo: todo.count))
+        if options.strict {
+            _ = try strictPath(options.outPath, workspaceRoot: options.workspaceRoot, expectFile: false)
+            strictOut = try StrictResultWriter(path: options.outPath)
+        } else {
+            out = try LineAppender(path: options.outPath)
+            meta = try LineAppender(path: options.outPath + ".meta.jsonl")
+            meta.append(runMetadata(device: device, total: segments.count, todo: todo.count))
+        }
 
         if let sampler {
             sampler.start()
@@ -128,18 +312,35 @@ final class Runner {
         var done = 0
         for (index, segment) in todo.enumerated() {
             let row = runSegment(segment)
-            out.append(row)
+            if options.strict {
+                if (row["late_changes_prev"] as? Int ?? 0) > 0 { try strictOut?.markPreviousLate() }
+                try strictOut?.append(row)
+            } else {
+                out.append(row)
+            }
             done += 1
             report(index: index, count: todo.count, row: row)
+            if lastAbortStatus != 0 {
+                status = lastAbortStatus
+                break
+            }
             if row["driver_fault"] as? Bool == true {
-                status = 2
+                status = row["operator_abort"] as? Bool == true
+                    ? ((row["interference_type"] as? String) == "user_interrupt" ? 130 : 3)
+                    : 2
+                break
+            }
+            if options.strict && ["empty", "timeout"].contains(row["status"] as? String ?? "") {
+                status = 4
                 break
             }
         }
         sampler?.stop()
         player?.stop()
-        meta.append(["run_id": runID, "event": "end", "finished_utc": ISO8601DateFormatter().string(from: Date()),
-                     "segments_run": done, "exit_status": Int(status)])
+        if !options.strict {
+            meta.append(["run_id": runID, "event": "end", "finished_utc": ISO8601DateFormatter().string(from: Date()),
+                         "segments_run": done, "exit_status": Int(status)])
+        }
         return status
     }
 
@@ -150,22 +351,53 @@ final class Runner {
     }
 
     private func runSegment(_ segment: Segment) -> [String: Any] {
-        var row: [String: Any] = ["run_id": runID, "id": segment.id, "lang": segment.lang, "wav": segment.wav.path,
-                                  "dry_run": options.dryRun, "prev_id": previousID ?? NSNull(),
-                                  "thermal_state": thermalState()]
-        previousID = segment.id
+        lastAbortStatus = 0
+        var row: [String: Any] = ["run_id": runID, "id": segment.id, "lang": segment.lang,
+                                  "dry_run": options.dryRun, "thermal_state": thermalState()]
+        if options.strict {
+            row["session_id"] = options.sessionID
+            row["attempt"] = options.attempt
+            row["phase"] = segment.phase
+            row["source_record_id"] = segment.sourceRecordID
+            row["low_power_mode"] = ProcessInfo.processInfo.isLowPowerModeEnabled
+        } else {
+            row["prev_id"] = previousID ?? NSNull()
+            row["wav"] = segment.wav.path
+        }
         do {
             try measure(segment, into: &row)
             row["driver_fault"] = false
             row["driver_fault_reason"] = NSNull()
+        } catch let abort as RunAbort {
+            lastAbortStatus = abort.status
+            player?.stop()
+            poster?.releaseAll()
+            if options.strict && dictationOpen, case .toggle = options.trigger {
+                row["toggle_may_remain_open"] = true
+                FileHandle.standardError.write(Data("e1-driver: toggle recording may still be open; manually stop or restart Typeless\n".utf8))
+            }
+            dictationOpen = false
+            row["driver_fault"] = false
+            row["status"] = row["status"] ?? "interrupted"
+            row["focus_lost"] = (row["focus_lost"] as? Bool == true) || abort.focusLost
+            row["route_lost"] = (row["route_lost"] as? Bool == true) || abort.routeLost
+            row["late_write"] = (row["late_write"] as? Bool == true) || abort.kind == "late_write"
+            row["operator_abort"] = abort.kind == "user_interrupt"
+            row["interference_type"] = abort.kind
+            FileHandle.standardError.write(Data("e1-driver: \(abort.reason)\n".utf8))
         } catch {
             poster?.releaseAll()
+            player?.stop()
             row["driver_fault"] = true
             row["driver_fault_reason"] = "\(error)"
-            if dictationOpen {
+            if dictationOpen && !options.strict {
                 row["fault_stopped_dictation"] = stopOpenDictation()
+            } else if dictationOpen {
+                row["toggle_may_remain_open"] = true
             }
+            dictationOpen = false
         }
+        previousID = segment.id
         return row
     }
 
@@ -185,7 +417,7 @@ final class Runner {
         var lastChange = MachClock.now()
         while MachClock.now() < giveUp && MachClock.now() < lastChange + quiet {
             usleep(50_000)
-            sink.poll()
+            try? sink.poll()
             if sink.events.count != seen {
                 seen = sink.events.count
                 lastChange = MachClock.now()
@@ -204,27 +436,52 @@ final class Runner {
             row["audio_file"] = url.path
         }
 
+        if options.strict { try checkStrictState(forceDeviceCheck: true) }
         var focused = try sink.send("clear \(segment.id)").hasSuffix("key=1")
-        if !focused && !options.dryRun {
-            focused = try focusSink()
+        if !focused && !options.dryRun && !options.strict { focused = try focusSink() }
+        if options.strict && !focused {
+            row["focus_lost"] = true
+            throw RunAbort(status: 3, reason: "E1 Sink lost focus before recording began", kind: "focus_lost",
+                           focusLost: true, routeLost: false)
         }
         row["sink_key"] = focused
         if !focused && !options.dryRun {
             throw E1Error("e1-sink's text field is not focused; bring its window to the front")
         }
         let clearIndex = try waitForClear(label: segment.id)
-        // Every text change still in the log before this segment's clear came after the
-        // previous segment's observation ended (that observation consumed the rest): a late write.
-        row["t_clear"] = sink.events[clearIndex].t
-        row["late_changes_prev"] = sink.events[..<clearIndex].filter { $0.kind == .text }.count
+        let clearT = sink.events[clearIndex].t
+        row["t_clear"] = clearT
+        let lateBeforeClear = sink.events[..<clearIndex].filter { $0.kind == .text }.count
+        row["late_changes_prev"] = lateBeforeClear
         sink.consume(through: clearIndex)
+        if options.strict && lateBeforeClear > 0 {
+            row["late_write"] = true
+            let context = previousID == nil ? "before this session's first segment" : "between segments"
+            throw RunAbort(status: 3, reason: "late Typeless text arrived \(context); current segment was not started",
+                           kind: "late_write", focusLost: false, routeLost: false)
+        }
+
+        if options.strict {
+            try checkStrictState(forceDeviceCheck: true)
+            let afterClear = sink.events.filter { $0.kind == .text && $0.t > clearT }.count
+            if afterClear > 0 {
+                row["changes_before_keydown"] = true
+                row["n_changes_before_keydown"] = afterClear
+                throw RunAbort(status: 3, reason: "text changed after clear and before key-down; segment attribution is unsafe",
+                               kind: "late_write", focusLost: false, routeLost: false)
+            }
+        }
 
         let tKeydown = try startDictation()
         dictationOpen = true
         row["t_keydown"] = tKeydown
+        if options.strict { try checkStrictState(forceDeviceCheck: true) }
         let (tAudioStart, tAudioEnd) = try play(audio)
         row["t_audio_start"] = tAudioStart
         row["t_audio_end"] = tAudioEnd
+        let contentEnd = tAudioStart + MachClock.seconds(preSilenceSeconds + audio.wavDuration)
+        row["t_content_end_est"] = contentEnd
+        if options.strict { try checkStrictState(forceDeviceCheck: true) }
         let (tStop, tEndKeydown) = try stopDictation()
         dictationOpen = false
         row["t_stop"] = tStop
@@ -233,15 +490,20 @@ final class Runner {
 
         let deadline = tStop + MachClock.seconds(options.deadlineBaseSeconds + audio.wavDuration)
         row["deadline"] = deadline
-        let end = options.settleSeconds > 0 ? waitForSettle(after: tKeydown, stop: tStop, deadline: deadline) : deadline
+        let result = options.settleSeconds > 0
+            ? try waitForSettle(after: tKeydown, stop: tStop, deadline: deadline)
+            : (deadline, false)
+        let end = result.0
         MachClock.sleep(until: end)
         row["observe_end"] = end
-        row["settled"] = end < deadline
+        row["settled"] = result.1
         // The reply comes after the sink's main thread logged the mark, so every
         // change made before the end of observation is in the log by then.
         try sink.send("mark \(segment.id) end")
-        sink.poll()
+        try sink.poll()
         let window = sink.events.filter { $0.t <= end }
+        let lateChanges = sink.events.filter { $0.t > end && $0.kind == .text }
+        let eventTrail = sink.events.filter { $0.t >= clearT }
         sink.consume(upToTime: end)
 
         let observed = window.filter { $0.t >= tKeydown }
@@ -256,13 +518,51 @@ final class Runner {
         row["n_changes_before_stop"] = changes.filter { $0.t < tStop }.count
         row["n_changes_before_keydown"] = window.filter { $0.kind == .text && $0.t < tKeydown }.count
         row["focus_lost"] = observed.contains { $0.kind == .focus && $0.key == false }
+        row["late_changes_after_observe"] = lateChanges.count
+        if !lateChanges.isEmpty { row["late_write"] = true; row["late_mutation"] = true }
+        if let tLast {
+            row["early_output"] = tLast < tStop
+            row["pre_content_end_output"] = tLast < contentEnd
+        } else {
+            row["early_output"] = false
+            row["pre_content_end_output"] = false
+        }
+        row["event_timing"] = eventTrail.enumerated().map { index, event in
+            ["event": event.kind.rawValue, "t": event.t, "seq": index,
+             "text_length": event.text.map { $0.utf8.count as Any } ?? NSNull(),
+             "focus": event.key.map { $0 as Any } ?? NSNull()] as [String: Any]
+        }
 
         if isBlank(finalText) {
             row["status"] = "empty"
+        } else if options.strict {
+            row["status"] = result.1 ? "complete" : "timeout"
         } else if let tLast, tLast + MachClock.seconds(stillWritingSeconds) > end {
             row["status"] = "timeout"
         } else {
             row["status"] = "complete"
+        }
+
+        if options.strict && options.settleSeconds == 15, let tLast {
+            var calibration: [String: Any] = [:]
+            for shortSettle in [3, 5, 10] {
+                let short = settleSnapshot(changes, stop: tStop, seconds: shortSettle)
+                let later = changes.filter { $0.t > short.end }
+                calibration[String(shortSettle)] = [
+                    "same_as_15s": short.text == finalText && later.isEmpty,
+                    "short_text_length": short.text.utf8.count,
+                    "short_observe_end": short.end,
+                    "last_mutation_after_short_ms": later.last.map { (Double($0.t) - Double(tStop)) / 1e6 } as Any? ?? NSNull(),
+                    "final_last_mutation_ms": (Double(tLast) - Double(tStop)) / 1e6,
+                ]
+            }
+            row["calibration"] = calibration
+        }
+
+        if options.strict && (row["focus_lost"] as? Bool == true || !lateChanges.isEmpty) {
+            let lost = row["focus_lost"] as? Bool == true
+            throw RunAbort(status: 3, reason: lost ? "E1 Sink focus was lost during observation" : "late Typeless text arrived after the observation boundary",
+                           kind: lost ? "focus_lost" : "late_write", focusLost: lost, routeLost: false)
         }
 
         if let sampler {
@@ -275,17 +575,67 @@ final class Runner {
 
     /// The time observation can end: when the field holds text that has not changed
     /// for settleSeconds and the stop key is at least that long past, else the deadline.
-    private func waitForSettle(after tKeydown: UInt64, stop tStop: UInt64, deadline: UInt64) -> UInt64 {
+    private func waitForSettle(after tKeydown: UInt64, stop tStop: UInt64, deadline: UInt64) throws -> (UInt64, Bool) {
         let settle = MachClock.seconds(options.settleSeconds)
         while true {
-            sink.poll()
+            if options.strict { try checkStrictState() }
+            try sink.poll()
             let now = MachClock.now()
-            if now >= deadline { return deadline }
+            if !options.strict && now >= deadline { return (deadline, false) }
             if let last = sink.events.last(where: { $0.kind == .text && $0.t >= tKeydown }), !isBlank(last.text ?? ""),
                now >= max(last.t, tStop) + settle {
-                return now
+                let target = max(last.t, tStop) + settle
+                let completed = options.strict ? target <= deadline : target < deadline
+                return (options.strict ? target : now, completed)
             }
+            if now >= deadline { return (deadline, false) }
             usleep(50_000)
+        }
+    }
+
+    private func settleSnapshot(_ changes: [SinkEvent], stop tStop: UInt64, seconds: Int) -> (text: String, end: UInt64) {
+        let settle = MachClock.seconds(Double(seconds))
+        var text = ""
+        var lastAtOrBeforeStop = tStop
+        let later: [SinkEvent]
+        for event in changes where event.t <= tStop {
+            text = event.text ?? ""
+            lastAtOrBeforeStop = event.t
+        }
+        var end = max(lastAtOrBeforeStop, tStop) + settle
+        later = changes.filter { $0.t > tStop }
+        for event in later {
+            if event.t > end { break }
+            text = event.text ?? ""
+            end = max(event.t, tStop) + settle
+        }
+        return (text, end)
+    }
+
+    private func checkStrictState(forceDeviceCheck: Bool = false) throws {
+        guard options.strict else { return }
+        if interruptionRequested() {
+            throw RunAbort(status: 130, reason: "interrupted by Ctrl-C or SIGTERM; held key released",
+                           kind: "user_interrupt", focusLost: false, routeLost: false)
+        }
+        try sink.poll()
+        if sink.events.contains(where: { $0.kind == .focus && $0.key == false }) {
+            throw RunAbort(status: 3, reason: "E1 Sink focus was lost; stopping without another key-down",
+                           kind: "focus_lost", focusLost: true, routeLost: false)
+        }
+        let focusStatus = try sink.send("status")
+        if !focusStatus.hasSuffix("key=1") {
+            throw RunAbort(status: 3, reason: "E1 Sink text field lost focus; stopping without a recovery tap",
+                           kind: "focus_lost", focusLost: true, routeLost: false)
+        }
+        let now = MachClock.now()
+        if forceDeviceCheck || lastDeviceCheck == 0 || now - lastDeviceCheck >= MachClock.seconds(1) {
+            guard let selectedDeviceID, AudioDevices.defaultInputIs(selectedDeviceID),
+                  player?.boundDevice() == selectedDeviceID else {
+                throw RunAbort(status: 3, reason: "BlackHole input or engine output route changed",
+                               kind: "audio_route_lost", focusLost: false, routeLost: true)
+            }
+            lastDeviceCheck = now
         }
     }
 
@@ -303,7 +653,8 @@ final class Runner {
     private func waitForClear(label: String) throws -> Int {
         let giveUp = MachClock.now() + MachClock.seconds(2)
         while MachClock.now() < giveUp {
-            sink.poll()
+            if options.strict { try checkStrictState() }
+            try sink.poll()
             if let index = sink.events.firstIndex(where: { $0.kind == .clear && $0.label == label }) { return index }
             usleep(5000)
         }
@@ -331,7 +682,10 @@ final class Runner {
     }
 
     private func play(_ audio: PaddedAudio) throws -> (UInt64, UInt64) {
-        if let player { return try player.play(audio.buffer) }
+        if let player {
+            if options.strict { return try player.play(audio.buffer, check: { try self.checkStrictState() }) }
+            return try player.play(audio.buffer)
+        }
         // Audio written to a file: keep the real-time pacing without playing it.
         let start = MachClock.now()
         MachClock.sleep(until: start + MachClock.seconds(audio.paddedDuration))
@@ -424,17 +778,26 @@ func swapUsage() -> [String: Any] {
 }
 
 private var signalSources: [DispatchSourceSignal] = []
+private let interruptionLock = NSLock()
+private var interrupted = false
 
-/// On SIGINT, SIGTERM or SIGHUP, releases any held hotkey before exiting, so an
-/// interrupted run never leaves the dictation key down.
-func installInterruptHandler(_ poster: HotkeyPoster) {
-    for number in [SIGINT, SIGTERM, SIGHUP] {
+func interruptionRequested() -> Bool {
+    interruptionLock.lock()
+    defer { interruptionLock.unlock() }
+    return interrupted
+}
+
+/// Request safe cleanup in the runner loop. The poster tracks only keys it posted.
+func installInterruptHandler(_ poster: HotkeyPoster, player: AudioPlayer?) {
+    for number in [SIGINT, SIGTERM] {
         signal(number, SIG_IGN)
         let source = DispatchSource.makeSignalSource(signal: number, queue: .global())
         source.setEventHandler {
+            interruptionLock.lock()
+            interrupted = true
+            interruptionLock.unlock()
             poster.releaseAll()
-            FileHandle.standardError.write(Data("e1-driver: interrupted; hotkey released\n".utf8))
-            exit(130)
+            player?.stop()
         }
         source.resume()
         signalSources.append(source)
