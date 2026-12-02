@@ -80,8 +80,8 @@ final class LineTail {
     private let maxLineBytes: Int
     private(set) var overflowed = false
 
-    /// Starts at the current end of the file, so lines written before this
-    /// object existed are never returned.
+    /// Strict sessions inspect the complete startup baseline; legacy runs tail
+    /// from EOF so historical log events remain ignored.
     init(path: String, strict: Bool = false, maxLineBytes: Int = Int.max) throws {
         if strict {
             var info = stat()
@@ -94,7 +94,7 @@ final class LineTail {
         let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
         self.handle = handle
         self.maxLineBytes = maxLineBytes
-        handle.seekToEndOfFile()
+        if strict { handle.seek(toFileOffset: 0) } else { handle.seekToEndOfFile() }
     }
 
     func readNew() -> [[String: Any]] {

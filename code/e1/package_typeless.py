@@ -7,7 +7,7 @@ from pathlib import Path
 from zipfile import ZIP_DEFLATED, ZipFile
 
 REPO = Path(__file__).resolve().parents[2]
-ALLOWLIST = (
+BASE_ALLOWLIST = (
     "README-Typeless.md",
     "code/e1/aasr_sample.py",
     "code/e1/score.py",
@@ -15,20 +15,28 @@ ALLOWLIST = (
     "code/e1/build.sh",
     "code/e1/hardware/typeless.py",
     "code/e1/package_typeless.py",
-    "code/e1/Sources/Common/JSONLines.swift",
-    "code/e1/Sources/Common/MachClock.swift",
-    "code/e1/Sources/Common/UnixSocket.swift",
-    "code/e1/Sources/Driver/Args.swift",
-    "code/e1/Sources/Driver/Audio.swift",
-    "code/e1/Sources/Driver/Hotkey.swift",
-    "code/e1/Sources/Driver/MemorySampler.swift",
-    "code/e1/Sources/Driver/Run.swift",
-    "code/e1/Sources/Driver/SinkLink.swift",
-    "code/e1/Sources/Driver/main.swift",
-    "code/e1/Sources/Sink/main.swift",
+    "code/e1/typeless-swift-sources.txt",
     "code/e1/tests/test_typeless_offline.py",
+    "code/e1/tests/settle_tests.swift",
     "data/e1/aasr-test.jsonl",
 )
+
+
+def source_list() -> tuple[str, ...]:
+    path = REPO / "code/e1/typeless-swift-sources.txt"
+    sources = []
+    for line in path.read_text().splitlines():
+        if line.strip():
+            target, relative = line.split(maxsplit=1)
+            if target not in {"both", "driver", "sink"} or Path(relative).is_absolute() or ".." in Path(relative).parts:
+                raise ValueError("Typeless Swift source list is malformed")
+            sources.append("code/e1/" + relative)
+    if len(sources) != len(set(sources)):
+        raise ValueError("Typeless Swift source list contains duplicates")
+    return tuple(sources)
+
+
+ALLOWLIST = BASE_ALLOWLIST + source_list()
 
 
 def source_entries() -> list[tuple[str, Path]]:

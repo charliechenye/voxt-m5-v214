@@ -62,6 +62,9 @@ enum AudioDevices {
     /// Inputs must be BlackHole itself or an aggregate containing only BlackHole; this
     /// prevents a physical microphone from entering the documented loopback path.
     static func requireConfiguration(playbackName: String, expectedInputName: String) throws -> AudioConfiguration {
+        guard playbackName == "BlackHole 2ch" else {
+            throw E1Error("Typeless benchmark playback is fixed to BlackHole 2ch")
+        }
         let devices = try all()
         func unique(_ name: String, role: String) throws -> AudioDevice {
             let matches = devices.filter { $0.name == name }

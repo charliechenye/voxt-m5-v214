@@ -790,7 +790,17 @@ if __name__ == "__main__":
         if part6:
             if len(argv) < 2:
                 raise SystemExit("a work directory is required")
-            forwarded = [value for value in argv if value not in ("--part", "6", "--part=6")]
+            forwarded = []
+            index = 0
+            while index < len(argv):
+                if argv[index] == "--part=6":
+                    index += 1
+                    continue
+                if argv[index] == "--part" and index + 1 < len(argv) and argv[index + 1] == "6":
+                    index += 2
+                    continue
+                forwarded.append(argv[index])
+                index += 1
             raise SystemExit(subprocess.run([sys.executable, "-B", str(HERE / "typeless.py"), *forwarded],
                                             cwd=E1).returncode)
 

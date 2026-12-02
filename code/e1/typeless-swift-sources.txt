@@ -1,0 +1,11 @@
+both Sources/Common/JSONLines.swift
+both Sources/Common/MachClock.swift
+both Sources/Common/UnixSocket.swift
+driver Sources/Driver/Args.swift
+driver Sources/Driver/Audio.swift
+driver Sources/Driver/Hotkey.swift
+driver Sources/Driver/Run.swift
+driver Sources/Driver/Settle.swift
+driver Sources/Driver/SinkLink.swift
+driver Sources/Driver/main.swift
+sink Sources/Sink/main.swift

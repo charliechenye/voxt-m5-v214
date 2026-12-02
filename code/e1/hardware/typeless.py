@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 import fcntl
 import hashlib
 import json
@@ -44,8 +45,8 @@ score = _load_python_source("score", E1 / "score.py")
 SAMPLE = REPO / "data/e1/aasr-test.jsonl"
 APP = Path("/Applications/Typeless.app")
 BUILD = E1 / "build/typeless"
-PROTOCOL_VERSION = "typeless-v2"
-SCHEMA_VERSION = 3
+PROTOCOL_VERSION = "typeless-v2.1"
+SCHEMA_VERSION = 4
 OFFICIAL_COUNT = {"en": 67, "zh": 83}
 ALLOWED_KEYS = {"fn", "right_option", "right_command", "right_control"}
 ALLOWED_TRIGGERS = {"hold", "toggle"}
@@ -81,29 +82,26 @@ DECLARATION_VALUES = {
 PLAN_KEYS = {
     "schema_version", "protocol", "dataset", "source_hashes", "driver_sha256", "sink_sha256",
     "sample_sha256", "manifest_sha256", "metadata_sha256", "checksums_sha256", "audio_hashes",
-    "pilot_sha256", "typeless", "hardware", "audio_preflight", "config", "declarations", "fingerprint",
+    "pilot_sha256", "typeless", "hardware", "config", "declarations", "fingerprint",
 }
+def typeless_swift_sources() -> tuple[Path, ...]:
+    source_list = E1 / "typeless-swift-sources.txt"
+    entries = []
+    for line in source_list.read_text().splitlines():
+        if line.strip():
+            target, relative = line.split(maxsplit=1)
+            if target not in {"both", "driver", "sink"} or Path(relative).is_absolute() or ".." in Path(relative).parts:
+                raise ValueError("Typeless Swift source list is malformed")
+            entries.append(E1 / relative)
+    if len(entries) != len(set(entries)):
+        raise ValueError("Typeless Swift source list contains duplicates")
+    return tuple(entries)
+
+
 SOURCE_FILES = (
     E1 / "hardware/typeless.py", E1 / "aasr_sample.py", E1 / "score.py", E1 / "hanzi.py",
-    E1 / "build.sh", E1 / "Sources/Common/JSONLines.swift", E1 / "Sources/Common/MachClock.swift",
-    E1 / "Sources/Common/UnixSocket.swift", E1 / "Sources/Driver/Args.swift",
-    E1 / "Sources/Driver/Audio.swift", E1 / "Sources/Driver/Hotkey.swift",
-    E1 / "Sources/Driver/Run.swift", E1 / "Sources/Driver/SinkLink.swift",
-    E1 / "Sources/Driver/main.swift", E1 / "Sources/Sink/main.swift",
-)
-RESULT_ALLOWLIST = {
-    "id", "source_record_id", "lang", "status", "phase", "attempt", "run_id", "session_id",
-    "t_keydown", "t_clear", "t_audio_start", "t_audio_end", "t_content_end_est", "t_stop",
-    "t_end_keydown", "t_first", "t_last", "observe_end", "deadline", "n_changes",
-    "n_changes_before_stop", "n_changes_before_keydown", "late_changes_prev",
-    "late_changes_after_observe", "audio_duration_s", "padded_duration_s", "early_output",
-    "pre_content_end_output", "focus_lost", "route_lost", "late_write", "late_mutation",
-    "changes_before_keydown", "settled", "final_text", "event_timing", "calibration",
-    "thermal_state", "low_power_mode", "operator_abort", "driver_fault", "dry_run", "interference_type",
-}
-EVENT_ALLOWLIST = {"event", "t", "seq", "text_length", "focus"}
-
-
+    E1 / "build.sh", E1 / "package_typeless.py", E1 / "typeless-swift-sources.txt",
+) + typeless_swift_sources()
 class TypelessError(RuntimeError):
     pass
 
@@ -236,6 +234,16 @@ def workspace_lock(root: Path):
     return fd
 
 
+@contextmanager
+def locked_workspace(root: Path):
+    fd = workspace_lock(root)
+    try:
+        yield
+    finally:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
+
+
 def run_checked(command: list[str], *, cwd=E1, stdout=subprocess.PIPE) -> subprocess.CompletedProcess:
     try:
         result = subprocess.run(command, cwd=cwd, stdout=stdout, stderr=subprocess.PIPE,
@@ -341,31 +349,15 @@ def validate_user_config(key: str | None, trigger: str | None, old: dict | None,
         if (not isinstance(value, str) or not value or len(value) > 128 or value.strip() != value
                 or any(ord(char) < 32 for char in value)):
             raise TypelessError(f"{flag} must be a non-empty device name of at most 128 printable characters")
+    if selected_playback != DEFAULT_PLAYBACK_DEVICE:
+        raise TypelessError("Typeless benchmark playback is fixed to BlackHole 2ch")
     config = {"playback_device": selected_playback, "expected_input_device": selected_input,
               "key": selected_key, "trigger": selected_trigger,
               "presses": 1 if selected_trigger == "toggle" else None,
-              "press_ms": 40 if selected_trigger == "toggle" else None,
-              "press_gap_ms": 80 if selected_trigger == "toggle" else None}
+              "press_ms": 40 if selected_trigger == "toggle" else None}
     if old is not None and config != {k: old_config.get(k) for k in config}:
         raise TypelessError("shortcut or audio device configuration differs from plan.json; use a new work directory")
     return config
-
-
-def audio_preflight_record(config: dict) -> dict:
-    return {"playback_device": config["playback_device"], "playback_output_channels": True,
-            "expected_input_device": config["expected_input_device"], "expected_input_channels": True,
-            "expected_input_is_default": True,
-            "aggregate_subdevices": None if config["expected_input_device"] == "BlackHole 2ch"
-            else ["BlackHole 2ch"], "physical_microphone_excluded": True}
-
-
-def _check_audio_preflight(config: dict, driver: Path | None, fixture_preflight) -> None:
-    if fixture_preflight is not None:
-        fixture_preflight(config)
-    else:
-        if driver is None:
-            raise TypelessError("fixture prepare needs a fixture preflight callback")
-        preflight(driver, config)
 
 
 def declared_settings(args) -> dict:
@@ -450,7 +442,7 @@ def plan_fingerprint_fields(plan: dict) -> dict:
     return {k: plan[k] for k in ("schema_version", "protocol", "dataset", "source_hashes", "driver_sha256",
                                   "sink_sha256", "sample_sha256", "manifest_sha256", "metadata_sha256",
                                   "checksums_sha256", "audio_hashes", "pilot_sha256", "typeless", "hardware",
-                                  "audio_preflight", "config", "declarations")}
+                                  "config", "declarations")}
 
 
 def calculate_plan_fingerprint(plan: dict) -> str:
@@ -458,10 +450,20 @@ def calculate_plan_fingerprint(plan: dict) -> str:
                                    ensure_ascii=False, separators=(",", ":")).encode())
 
 
+def _discard_interrupted_prepare(v2: Path) -> None:
+    allowed = {"samples.jsonl", "pilot-source.jsonl", "pilot-samples.jsonl"}
+    entries = [entry for entry in v2.iterdir() if entry.name != ".lock"]
+    unexpected = [entry.name for entry in entries if entry.name not in allowed]
+    if unexpected:
+        raise TypelessError("prepare artifacts are incomplete beside existing session data; use a new work directory")
+    for entry in entries:
+        path = safe_file(v2.parent, f"v2/{entry.name}")
+        if path.exists():
+            path.unlink()
+
+
 def _prepare(workdir: Path, key: str | None, trigger: str | None, declarations: dict,
-            *, fixture_fetch=None, fixture_preflight=None, fixture_build=None,
-            fixture_app=None, fixture_hardware=None, playback_device=None,
-            expected_input_device=None) -> dict:
+             *, playback_device=None, expected_input_device=None) -> dict:
     root = private_directory(workdir, create=True)
     v2 = ensure_dir(root, "v2")
     existing_path = safe_file(root, "v2/plan.json")
@@ -471,79 +473,59 @@ def _prepare(workdir: Path, key: str | None, trigger: str | None, declarations: 
         for name, value in declarations.items():
             if value != "unknown" and value != existing["declarations"].get(name):
                 raise TypelessError(f"declared setting {name} differs from plan.json; use a new work directory")
-        plan, driver, _sink = validate_plan(root, fixture_build=fixture_build,
-                                            fixture_app=fixture_app, fixture_hardware=fixture_hardware)
-        if plan["config"] != config:
-            raise TypelessError("shortcut or audio device configuration changed; use a new work directory")
-        _check_audio_preflight(config, driver, fixture_preflight)
+        plan, driver, _sink = validate_plan(root)
+        preflight(driver, config)
         _print_pilot_coverage(read_jsonl(root / "v2/pilot-samples.jsonl"))
         print(f"plan OK: {plan['dataset']['languages']['en']} en / {plan['dataset']['languages']['zh']} zh")
         print(f"workspace: {root / 'v2'}")
         return plan
-    partial = [entry.name for entry in v2.iterdir() if entry.name != ".lock"]
-    if partial:
-        raise TypelessError("partial v2 artifacts already exist without a valid plan; use a new work directory")
-    app = fixture_app if fixture_app is not None else app_identity()
-    if fixture_build:
-        driver_hash, sink_hash = fixture_build()
-    else:
-        driver, sink = build_typeless()
-        driver_hash, sink_hash = sha256(driver), sha256(sink)
-    _check_audio_preflight(config, driver if not fixture_build else None, fixture_preflight)
+
+    _discard_interrupted_prepare(v2)
+    app = app_identity()
+    driver, sink = build_typeless()
+    driver_hash, sink_hash = sha256(driver), sha256(sink)
+    preflight(driver, config)
     audio_dir = ensure_dir(root, "audio")
     data_dir = ensure_dir(root, "audio/data")
-    sample_file = SAMPLE
-    if not sample_file.is_file():
-        raise TypelessError(f"fixed sample manifest is missing: {sample_file}")
-    official_manifest_path = v2 / "samples.jsonl"
-    if fixture_fetch:
-        official_rows = fixture_fetch(sample_file, data_dir, official_manifest_path)
-    else:
-        official_rows = aasr_sample.fetch_v2(sample_file, data_dir, official_manifest_path)
+    if not SAMPLE.is_file():
+        raise TypelessError(f"fixed sample manifest is missing: {SAMPLE}")
+    metadata_bytes = aasr_sample._read_official("data/benchmark.jsonl", aasr_sample.MAX_REMOTE_BYTES)
+    checksums_bytes = aasr_sample._read_official("metadata/sha256sums.txt", aasr_sample.MAX_REMOTE_BYTES)
+    official_manifest = v2 / "samples.jsonl"
+    official_rows = aasr_sample.fetch_v2(SAMPLE, data_dir, official_manifest,
+                                          metadata_bytes=metadata_bytes, checksums_bytes=checksums_bytes)
     if len(official_rows) != 150:
         raise TypelessError(f"fixed sample must have 150 rows, got {len(official_rows)}")
-    sample_langs = {lang: sum(r["lang"] == lang for r in official_rows) for lang in OFFICIAL_COUNT}
+    sample_langs = {lang: sum(row["lang"] == lang for row in official_rows) for lang in OFFICIAL_COUNT}
     if sample_langs != OFFICIAL_COUNT:
         raise TypelessError(f"fixed sample language counts changed: {sample_langs}")
+
     pilot_samples = select_pilot_rows(audio_dir, read_jsonl(SAMPLE))
-    # Remove the internal phase marker before passing the subset to the strict downloader.
-    pilot_source = [{k: r[k] for k in aasr_sample.SAMPLE_FIELDS} for r in pilot_samples]
-    write_jsonl(v2, "pilot-source.jsonl", pilot_source, replace=True)
-    pilot_manifest_path = v2 / "pilot-samples.jsonl"
-    if fixture_fetch:
-        pilot_rows = fixture_fetch(v2 / "pilot-source.jsonl", data_dir, pilot_manifest_path)
-    else:
-        pilot_rows = aasr_sample.fetch_v2(v2 / "pilot-source.jsonl", data_dir, pilot_manifest_path)
-    # The first three deterministically selected records per language are warm-ups.
+    pilot_source = [{key: row[key] for key in aasr_sample.SAMPLE_FIELDS} for row in pilot_samples]
+    write_jsonl(v2, "pilot-source.jsonl", pilot_source)
+    pilot_manifest = v2 / "pilot-samples.jsonl"
+    pilot_rows = aasr_sample.fetch_v2(v2 / "pilot-source.jsonl", data_dir, pilot_manifest,
+                                      metadata_bytes=metadata_bytes, checksums_bytes=checksums_bytes)
     for row, selected in zip(pilot_rows, pilot_samples):
         row["pilot_phase"] = selected["pilot_phase"]
     write_jsonl(v2, "pilot-samples.jsonl", pilot_rows, replace=True)
-    audio_hashes = {r["id"]: r["sha256"] for r in official_rows + pilot_rows}
-    pilot_sha = sha256(v2 / "pilot-samples.jsonl")
-    sample_sha = sha256(SAMPLE)
-    metadata_sha = sha256(audio_dir / "data/benchmark.jsonl")
-    if existing is not None:
-        old_declarations = existing["declarations"]
-        for name, value in declarations.items():
-            if value != "unknown" and value != old_declarations.get(name):
-                raise TypelessError(f"declared setting {name} differs from plan.json; use a new work directory")
-        declarations = old_declarations
+
+    audio_hashes = {row["id"]: row["sha256"] for row in official_rows + pilot_rows}
     plan = {
         "schema_version": SCHEMA_VERSION, "protocol": dict(STATIC_PROTOCOL),
         "dataset": {"name": aasr_sample.DATASET, "revision": aasr_sample.REVISION,
                     "sample_count": 150, "languages": sample_langs,
                     "checksum_origin": "pinned dataset metadata; not an independent signature"},
         "source_hashes": source_fingerprint(), "driver_sha256": driver_hash, "sink_sha256": sink_hash,
-        "sample_sha256": sample_sha, "manifest_sha256": sha256(official_manifest_path),
-        "metadata_sha256": metadata_sha, "checksums_sha256": sha256(audio_dir / "metadata/sha256sums.txt"),
-        "audio_hashes": audio_hashes,
-        "pilot_sha256": pilot_sha, "typeless": app,
-        "hardware": fixture_hardware if fixture_hardware is not None else hardware_fingerprint(),
-        "audio_preflight": audio_preflight_record(config),
-        "config": config, "declarations": declarations,
+        "sample_sha256": sha256(SAMPLE), "manifest_sha256": sha256(official_manifest),
+        "metadata_sha256": sha256(audio_dir / "data/benchmark.jsonl"),
+        "checksums_sha256": sha256(audio_dir / "metadata/sha256sums.txt"),
+        "audio_hashes": audio_hashes, "pilot_sha256": sha256(pilot_manifest),
+        "typeless": app, "hardware": hardware_fingerprint(),
+        "config": config,
+        "declarations": declarations,
     }
     plan["fingerprint"] = calculate_plan_fingerprint(plan)
-    plan_path = v2 / "plan.json"
     atomic_write(root, "v2/plan.json", json_bytes(plan))
     print(f"plan OK: {sample_langs['en']} en / {sample_langs['zh']} zh; 16 deterministic pilot clips")
     _print_pilot_coverage(pilot_rows)
@@ -552,24 +534,16 @@ def _prepare(workdir: Path, key: str | None, trigger: str | None, declarations: 
 
 
 def prepare(workdir: Path, key: str | None, trigger: str | None, declarations: dict,
-            *, fixture_fetch=None, fixture_preflight=None, fixture_build=None,
-            fixture_app=None, fixture_hardware=None, playback_device=None,
-            expected_input_device=None) -> dict:
+            *, playback_device=None, expected_input_device=None) -> dict:
     root = private_directory(workdir, create=True)
     ensure_dir(root, "v2")
-    lock = workspace_lock(root)
-    try:
+    with locked_workspace(root):
         return _prepare(root, key, trigger, declarations,
-                        fixture_fetch=fixture_fetch, fixture_preflight=fixture_preflight,
-                        fixture_build=fixture_build, fixture_app=fixture_app,
-                        fixture_hardware=fixture_hardware, playback_device=playback_device,
+                        playback_device=playback_device,
                         expected_input_device=expected_input_device)
-    finally:
-        fcntl.flock(lock, fcntl.LOCK_UN)
-        os.close(lock)
 
 
-def validate_plan(root: Path, *, fixture_build=None, fixture_app=None, fixture_hardware=None) -> tuple[dict, Path, Path]:
+def validate_plan(root: Path) -> tuple[dict, Path, Path]:
     v2 = safe_file(root, "v2/plan.json", required=True).parent
     plan = json.loads((v2 / "plan.json").read_text())
     if (not isinstance(plan, dict) or set(plan) != PLAN_KEYS
@@ -597,9 +571,6 @@ def validate_plan(root: Path, *, fixture_build=None, fixture_app=None, fixture_h
             not isinstance(value, str) or value not in DECLARATION_VALUES[key]
             for key, value in declarations.items())):
         raise TypelessError("plan declarations are outside the allowed manual value lists")
-    expected_audio = audio_preflight_record(config) if isinstance(config, dict) else None
-    if plan.get("audio_preflight") != expected_audio:
-        raise TypelessError("plan audio device preflight record is malformed")
     if plan.get("fingerprint") != calculate_plan_fingerprint(plan):
         raise TypelessError("plan fingerprint is invalid")
     if plan["sample_sha256"] != sha256(SAMPLE):
@@ -612,21 +583,17 @@ def validate_plan(root: Path, *, fixture_build=None, fixture_app=None, fixture_h
         raise TypelessError("cached pinned checksum metadata changed")
     if source_fingerprint() != plan["source_hashes"]:
         raise TypelessError("runner source changed since prepare; use a new work directory")
-    app = fixture_app if fixture_app is not None else app_identity()
+    app = app_identity()
     if app != plan["typeless"]:
         raise TypelessError("Typeless version/build/executable changed; use a new work directory")
-    if fixture_build is None:
-        driver = BUILD / "e1-driver"
-        sink = BUILD / "E1Sink.app/Contents/MacOS/e1-sink"
-        if driver.is_symlink() or sink.is_symlink() or not driver.is_file() or not sink.is_file():
-            raise TypelessError("clean Typeless build is missing; run prepare in a new work directory")
-        driver_hash, sink_hash = sha256(driver), sha256(sink)
-    else:
-        driver_hash, sink_hash = fixture_build
-        driver, sink = Path("fixture/e1-driver"), Path("fixture/e1-sink")
+    driver = BUILD / "e1-driver"
+    sink = BUILD / "E1Sink.app/Contents/MacOS/e1-sink"
+    if driver.is_symlink() or sink.is_symlink() or not driver.is_file() or not sink.is_file():
+        raise TypelessError("clean Typeless build is missing; run prepare in a new work directory")
+    driver_hash, sink_hash = sha256(driver), sha256(sink)
     if driver_hash != plan["driver_sha256"] or sink_hash != plan["sink_sha256"]:
         raise TypelessError("driver or Sink binary changed since prepare; use a new work directory")
-    hardware = fixture_hardware if fixture_hardware is not None else hardware_fingerprint()
+    hardware = hardware_fingerprint()
     if hardware != plan["hardware"]:
         raise TypelessError("static hardware or OS fingerprint changed; use a new work directory")
     samples = read_jsonl(safe_file(root, "v2/samples.jsonl", required=True))
@@ -675,118 +642,99 @@ def _child_directories(root: Path, relative: str) -> list[Path]:
     return children
 
 
-def _session_directories(root: Path, relative: str) -> list[tuple[Path, Path]]:
-    sessions = []
+def _load_sessions(root: Path, relative: str, fingerprint: str, *, run_id: str | None = None,
+                   lang: str | None = None, allow_unsealed=False) -> list[dict]:
+    """Read only one phase's sessions and validate their receipts, manifests, and result prefixes."""
+    phase = Path(relative).name
+    sessions, session_ids = [], set()
     for parent in _child_directories(root, relative):
-        for entry in parent.iterdir():
-            if entry.is_symlink():
-                raise TypelessError(f"refusing symlink in session directory: {entry}")
-            if entry.name in ("en", "zh"):
-                _require_private_directory(entry)
-            elif entry.name == "cycle.json" and entry.is_file():
-                info = entry.stat()
-                if info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) & 0o077:
-                    raise TypelessError(f"{entry} must be owned by this user and mode 0600")
-                continue
-            else:
-                raise TypelessError(f"unexpected entry in session directory: {entry}")
-        for lang in ("en", "zh"):
-            rel = Path(relative) / parent.name / lang
-            session = _no_symlink_components(root, rel)
-            if not session.exists():
+        if run_id is not None and parent.name != run_id:
+            continue
+        for session in sorted(parent.iterdir()):
+            if session.is_symlink() or not session.is_dir() or session.name not in ("en", "zh"):
+                raise TypelessError(f"unexpected entry in session run: {session}")
+            session_lang = session.name
+            if lang is not None and session_lang != lang:
                 continue
             _require_private_directory(session)
             for entry in session.iterdir():
                 if entry.is_symlink() or not entry.is_file():
-                    raise TypelessError(f"unsafe file in session directory: {entry}")
+                    raise TypelessError(f"unsafe entry in session directory: {entry}")
                 info = entry.stat()
                 if info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) & 0o077:
                     raise TypelessError(f"{entry} must be owned by this user and mode 0600")
-            sessions.append((parent, session))
+
+            base = f"{relative}/{parent.name}/{session_lang}"
+            metadata_path = safe_file(root, f"{base}/session.json")
+            result_path = safe_file(root, f"{base}/results.jsonl")
+            manifest_path = safe_file(root, f"{base}/manifest.jsonl")
+            if not metadata_path.is_file():
+                if any(session.iterdir()):
+                    raise TypelessError(f"session has no start receipt and cannot be recovered safely: {session}")
+                continue
+            try:
+                metadata = json.loads(metadata_path.read_text())
+                session_id = str(uuid.UUID(metadata.get("session_id", "")))
+            except (OSError, ValueError, TypeError, AttributeError) as error:
+                raise TypelessError(f"session receipt is malformed: {metadata_path}") from error
+            attempt = metadata.get("attempt") if isinstance(metadata, dict) else None
+            if (not isinstance(metadata, dict) or metadata.get("plan_fingerprint") != fingerprint
+                    or metadata.get("run_id") != parent.name or metadata.get("phase") != phase
+                    or metadata.get("language") != session_lang or metadata.get("session_id") != session_id
+                    or not isinstance(attempt, int) or isinstance(attempt, bool) or attempt < 1):
+                raise TypelessError(f"session identity differs from the current plan: {session}")
+            if session_id in session_ids:
+                raise TypelessError(f"session UUID is repeated in {relative}: {session_id}")
+            session_ids.add(session_id)
+            if not manifest_path.is_file() or metadata.get("manifest_sha256") != sha256(manifest_path):
+                raise TypelessError(f"session manifest changed or is missing: {session}")
+            manifest = read_jsonl(manifest_path)
+            if any(not isinstance(row, dict) for row in manifest):
+                raise TypelessError(f"session manifest is malformed: {manifest_path}")
+            warmups = sum(row.get("phase") == "warmup" for row in manifest)
+            scored = sum(row.get("phase") == "scored" for row in manifest)
+            if (metadata.get("warmup_count") != warmups or metadata.get("scored_count") != scored
+                    or any(row.get("lang") != session_lang
+                           or not isinstance(row.get("id"), str)
+                           or row.get("phase") not in ("warmup", "scored")
+                           or not isinstance(row.get("source_record_id"), str) for row in manifest)
+                    or len({row["id"] for row in manifest}) != len(manifest)):
+                raise TypelessError(f"session manifest differs from its start receipt: {manifest_path}")
+
+            sealed = (metadata.get("finished_utc") is not None and "exit_status" in metadata
+                      and "results_sha256" in metadata)
+            if not sealed and not allow_unsealed:
+                raise TypelessError(f"session is unsealed and requires interrupted-session recovery: {session}")
+            rows = read_jsonl(result_path) if result_path.is_file() else []
+            results_hash = sha256(result_path) if result_path.is_file() else None
+            if sealed and metadata.get("results_sha256") != results_hash:
+                raise TypelessError(f"session results changed or are missing: {result_path}")
+            if not sealed and metadata.get("results_sha256") not in (None, results_hash):
+                raise TypelessError(f"unsealed session results changed after startup: {result_path}")
+            if len(rows) > len(manifest):
+                raise TypelessError(f"session results are longer than its manifest: {result_path}")
+            for row, expected in zip(rows, manifest):
+                if (row.get("session_id") != session_id or row.get("run_id") != parent.name
+                        or row.get("attempt") != attempt or row.get("lang") != session_lang
+                        or row.get("id") != expected.get("id") or row.get("phase") != expected.get("phase")
+                        or row.get("source_record_id") != expected.get("source_record_id")):
+                    raise TypelessError(f"result row provenance differs from its manifest: {result_path}")
+            sessions.append({"run_id": parent.name, "lang": session_lang, "path": session,
+                             "metadata": metadata, "manifest": manifest, "rows": rows,
+                             "result_path": result_path, "results_sha256": results_hash, "sealed": sealed})
     return sessions
 
 
-def _session_result_paths(root: Path, relative: str, lang: str) -> list[Path]:
-    paths = []
-    plan_path = safe_file(root, "v2/plan.json", required=True)
-    expected_fingerprint = json.loads(plan_path.read_text()).get("fingerprint")
-    for _parent, session in _session_directories(root, relative):
-        if session.name != lang:
-            continue
-        result = safe_file(root, (session.relative_to(root) / "results.jsonl").as_posix())
-        meta_path = safe_file(root, (session.relative_to(root) / "session.json").as_posix())
-        if result.exists() and not meta_path.exists():
-            raise TypelessError(f"session metadata is missing for results: {result}")
-        if not meta_path.exists():
-            continue
-        metadata = json.loads(meta_path.read_text())
-        if not isinstance(metadata, dict):
-            raise TypelessError(f"session metadata is malformed: {meta_path}")
-        expected_phase = Path(relative).name
-        try:
-            uuid.UUID(metadata.get("session_id", ""))
-            valid_session_id = True
-        except (ValueError, TypeError, AttributeError):
-            valid_session_id = False
-        attempt = metadata.get("attempt")
-        if (not isinstance(metadata, dict) or metadata.get("plan_fingerprint") != expected_fingerprint
-                or metadata.get("run_id") != session.parent.name
-                or metadata.get("language") != lang
-                or metadata.get("phase") != expected_phase or not valid_session_id
-                or not isinstance(attempt, int) or isinstance(attempt, bool) or attempt < 1):
-            raise TypelessError(f"session plan fingerprint differs from the current plan: {session}")
-        if not result.exists():
-            continue
-        recorded_hash = metadata.get("results_sha256")
-        if not isinstance(recorded_hash, str) or recorded_hash != sha256(result):
-            raise TypelessError(f"session results changed after completion: {result}")
-        for row in read_jsonl(result):
-            if (row.get("session_id") != metadata.get("session_id")
-                    or row.get("run_id") != metadata.get("run_id")
-                    or row.get("attempt") != metadata.get("attempt")
-                    or row.get("lang") != lang):
-                raise TypelessError(f"result row provenance differs from session metadata: {result}")
-        paths.append(result)
-    return paths
+def sink_command(executable: Path, sock_path: Path, log_path: Path, *, no_activate=False) -> list[str]:
+    command = [str(executable), "--strict", "--socket", str(sock_path), "--log", str(log_path)]
+    if no_activate:
+        command.append("--no-activate")
+    return command
 
 
-def _attempt_count(root: Path, relative: str, lang: str) -> int:
-    return sum(1 for _parent, session in _session_directories(root, relative)
-               if session.name == lang)
-
-
-def wait_sink(sock_path: Path, proc: subprocess.Popen, timeout=5) -> None:
-    end = time.monotonic() + timeout
-    last = None
-    while time.monotonic() < end:
-        if proc.poll() is not None:
-            raise TypelessError(f"E1 Sink exited during startup ({proc.returncode})")
-        try:
-            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
-                client.settimeout(2)
-                client.connect(str(sock_path))
-                client.sendall(b"ping\n")
-                reply = client.makefile("rb").readline(4097).decode().strip()
-            if reply == f"ok {proc.pid}":
-                return
-            raise TypelessError("E1 Sink handshake PID did not match the child started for this session")
-        except (OSError, UnicodeError) as e:
-            last = e
-            time.sleep(0.05)
-    raise TypelessError(f"E1 Sink IPC did not become ready: {last}")
-
-
-def quit_sink(sock_path: Path, proc: subprocess.Popen) -> None:
+def _sink_process_cleanup(proc: subprocess.Popen) -> None:
     if proc.poll() is not None:
         return
-    try:
-        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
-            client.settimeout(2)
-            client.connect(str(sock_path))
-            client.sendall(b"quit\n")
-            client.makefile("rb").readline(4097)
-    except OSError:
-        pass
     try:
         proc.wait(timeout=2)
     except subprocess.TimeoutExpired:
@@ -795,7 +743,51 @@ def quit_sink(sock_path: Path, proc: subprocess.Popen) -> None:
             proc.wait(timeout=2)
         except subprocess.TimeoutExpired:
             proc.kill()
-            proc.wait()
+            proc.wait(timeout=2)
+
+
+def wait_sink(sock_path: Path, proc: subprocess.Popen, driver_log: Path,
+              sink_log: Path, timeout=5) -> None:
+    end = time.monotonic() + timeout
+    last = None
+    while time.monotonic() < end:
+        code = proc.poll()
+        if code is not None:
+            raise TypelessError(f"E1 Sink exited during startup ({code}); driver log {driver_log}; Sink log {sink_log}")
+        try:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+                client.settimeout(2)
+                client.connect(str(sock_path))
+                client.sendall(b"ping\n")
+                reply = client.makefile("rb").readline(4097).decode().strip()
+            if reply != f"ok {proc.pid}":
+                raise TypelessError("E1 Sink handshake PID did not match this child; refusing the socket endpoint")
+            return
+        except TypelessError:
+            raise
+        except (OSError, UnicodeError) as e:
+            last = e
+            time.sleep(0.05)
+    code = proc.poll()
+    if code is not None:
+        raise TypelessError(f"E1 Sink exited during startup ({code}); driver log {driver_log}; Sink log {sink_log}")
+    raise TypelessError(f"E1 Sink IPC did not become ready ({last}); driver log {driver_log}; Sink log {sink_log}")
+
+
+def quit_sink(sock_path: Path, proc: subprocess.Popen) -> None:
+    if proc.poll() is None:
+        try:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+                client.settimeout(2)
+                client.connect(str(sock_path))
+                stream = client.makefile("rb")
+                client.sendall(b"ping\n")
+                if stream.readline(4097).decode().strip() == f"ok {proc.pid}":
+                    client.sendall(b"quit\n")
+                    stream.readline(4097)
+        except (OSError, UnicodeError):
+            pass
+    _sink_process_cleanup(proc)
 
 
 def phase_manifest(rows: list[dict], warmups: list[dict], root: Path,
@@ -817,8 +809,8 @@ def phase_manifest(rows: list[dict], warmups: list[dict], root: Path,
 def run_session(root: Path, plan: dict, driver: Path, sink_exe: Path, *, category: str,
                 session_parent: Path, lang: str, scored_rows: list[dict], warmup_rows: list[dict],
                 settle_s: int, deadline_base_s: int, smoke=False, operator_confirm=False,
-                attempt_no: int = 1, fixture_session=None) -> tuple[int, Path, list[dict]]:
-    if operator_confirm and fixture_session is None:
+                attempt_no: int = 1) -> tuple[int, Path, list[dict]]:
+    if operator_confirm:
         _confirm_manual_idle()
     session_id = str(uuid.uuid4())
     attempt = create_attempt(root / "v2", category, session_parent.name, lang)
@@ -837,28 +829,9 @@ def run_session(root: Path, plan: dict, driver: Path, sink_exe: Path, *, categor
                     "attempt": attempt_no, "phase": "smoke" if smoke else category,
                     "plan_fingerprint": plan["fingerprint"],
                     "language": lang, "started_utc": utc_now(),
-                    "warmup_count": warmup_count, "scored_count": len(scored_rows),
-                    "sink_pid_handshake": fixture_session is None}
-    if fixture_session is not None:
-        atomic_write(root, f"v2/{category}/{session_parent.name}/{lang}/session.json", json_bytes(session_meta))
-        code, rows = fixture_session(root=root, plan=plan, category=category,
-                                     session_parent=session_parent, lang=lang,
-                                     manifest=manifest, attempt_no=attempt_no,
-                                     session_id=session_uuid,
-                                     smoke=smoke, settle_s=settle_s,
-                                     deadline_base_s=deadline_base_s, result_rel=result_rel,
-                                     sink_log_rel=sink_log_rel, driver_log_rel=driver_log_rel)
-        data = b"".join((json.dumps(row, ensure_ascii=False, sort_keys=True) + "\n").encode() for row in rows)
-        atomic_write(root, result_rel, data)
-        session_meta.update({"finished_utc": utc_now(), "exit_status": code,
-                             "results_sha256": sha256(root / result_rel)})
-        atomic_write(root, f"v2/{category}/{session_parent.name}/{lang}/session.json", json_bytes(session_meta), replace=True)
-        if not (root / sink_log_rel).exists():
-            atomic_write(root, sink_log_rel, b"fixture sink log\n")
-        if not (root / driver_log_rel).exists():
-            atomic_write(root, driver_log_rel, b"fixture driver log\n")
-        print(f"{lang}: exit {code}; results {result_rel}; driver log {driver_log_rel}")
-        return code, attempt, rows
+                    "manifest_sha256": sha256(root / f"v2/{category}/{session_parent.name}/{lang}/manifest.jsonl"),
+                    "warmup_count": warmup_count, "scored_count": len(scored_rows)}
+    atomic_write(root, f"v2/{category}/{session_parent.name}/{lang}/session.json", json_bytes(session_meta))
     with (root / driver_log_rel).open("xb") as driver_log, (root / sink_log_rel).open("xb") as sink_log:
         os.chmod(root / driver_log_rel, 0o600)
         os.chmod(root / sink_log_rel, 0o600)
@@ -866,21 +839,18 @@ def run_session(root: Path, plan: dict, driver: Path, sink_exe: Path, *, categor
         os.chmod(socket_dir, 0o700)
         sock_path = socket_dir / "s"
         if len(os.fsencode(sock_path)) >= 104:
-            shutil.rmtree(socket_dir)
+            socket_dir.rmdir()
             raise TypelessError("private E1 Sink socket path exceeds macOS's sockaddr_un limit")
-        sink_cmd = [str(sink_exe), "--strict", "--socket", str(sock_path),
-                    "--log", str(root / sink_log_rel), "--activate"]
+        sink_cmd = sink_command(sink_exe, sock_path, root / sink_log_rel)
         old_umask = os.umask(0o077)
         sink_proc = driver_proc = None
         socket_identity = None
         try:
             sink_proc = subprocess.Popen(sink_cmd, stdin=subprocess.DEVNULL, stdout=sink_log,
                                          stderr=sink_log, close_fds=True)
-            wait_sink(sock_path, sink_proc)
+            wait_sink(sock_path, sink_proc, root / driver_log_rel, root / sink_log_rel)
             socket_stat = sock_path.lstat()
             socket_identity = (socket_stat.st_dev, socket_stat.st_ino)
-            atomic_write(root, f"v2/{category}/{session_parent.name}/{lang}/session.json",
-                         json_bytes(session_meta))
             command = [str(driver), "run", "--strict", "--manifest", str(root / f"v2/{category}/{session_parent.name}/{lang}/manifest.jsonl"),
                        "--out", str(root / result_rel), "--sink-socket", str(sock_path),
                        "--sink-log", str(root / sink_log_rel), "--sink-pid", str(sink_proc.pid),
@@ -889,35 +859,46 @@ def run_session(root: Path, plan: dict, driver: Path, sink_exe: Path, *, categor
                        "--expected-input-device", plan["config"]["expected_input_device"],
                        "--presses", str(plan["config"]["presses"] or 1),
                        "--press-ms", str(plan["config"]["press_ms"] or 40),
-                       "--press-gap-ms", str(plan["config"]["press_gap_ms"] or 80),
+                       "--press-gap-ms", "80",
                        "--settle-s", str(settle_s), "--deadline-base-s", str(deadline_base_s),
                        "--session-id", session_uuid, "--run-id", session_parent.name,
                        "--attempt", str(attempt_no), "--warmup-count", str(warmup_count),
                        "--workspace-root", str(root)]
             driver_proc = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=driver_log,
                                            stderr=driver_log, close_fds=True)
-            received_signal = [signal.SIGINT]
-            old_sigterm = signal.getsignal(signal.SIGTERM)
             def on_sigterm(_signum, _frame):
-                received_signal[0] = signal.SIGTERM
                 raise KeyboardInterrupt
-            signal.signal(signal.SIGTERM, on_sigterm)
+            old_sigterm = signal.signal(signal.SIGTERM, on_sigterm)
             try:
                 code = driver_proc.wait()
             except KeyboardInterrupt:
                 if driver_proc.poll() is None:
-                    driver_proc.send_signal(received_signal[0])
-                code = driver_proc.wait()
+                    driver_proc.send_signal(signal.SIGTERM)
+                try:
+                    code = driver_proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    driver_proc.terminate()
+                    try:
+                        code = driver_proc.wait(timeout=2)
+                    except subprocess.TimeoutExpired:
+                        driver_proc.kill()
+                        code = driver_proc.wait(timeout=2)
+                    print("driver did not stop after interrupt; terminated the owned process; manually reset Typeless")
             finally:
                 signal.signal(signal.SIGTERM, old_sigterm)
         finally:
             if driver_proc is not None and driver_proc.poll() is None:
                 driver_proc.send_signal(signal.SIGTERM)
                 try:
-                    driver_proc.wait(timeout=3)
+                    driver_proc.wait(timeout=5)
                 except subprocess.TimeoutExpired:
                     driver_proc.terminate()
-                    driver_proc.wait()
+                    try:
+                        driver_proc.wait(timeout=2)
+                    except subprocess.TimeoutExpired:
+                        driver_proc.kill()
+                        driver_proc.wait(timeout=2)
+                    print("driver cleanup required terminating the owned process; manually reset Typeless")
             if sink_proc is not None:
                 quit_sink(sock_path, sink_proc)
             # Unlink only the exact socket inode created by the child; never recurse
@@ -976,454 +957,338 @@ def _pilot_warmup_and_scored(pilot_rows: list[dict], lang: str) -> tuple[list[di
     return warmups, scored
 
 
-def smoke(workdir: Path, lang: str, *, fixture_build=None, fixture_app=None,
-          fixture_hardware=None, fixture_session=None) -> int:
+def smoke(workdir: Path, lang: str) -> int:
     if lang not in ("en", "zh"):
         raise TypelessError("--lang must be en or zh")
     root = private_directory(workdir)
-    plan, driver, sink = validate_plan(root, fixture_build=fixture_build,
-                                       fixture_app=fixture_app, fixture_hardware=fixture_hardware)
-    lock = workspace_lock(root)
-    try:
+    with locked_workspace(root):
+        plan, driver, sink = validate_plan(root)
         ensure_dir(root, "v2/smoke")
         pilot_rows = read_jsonl(root / "v2/pilot-samples.jsonl")
-        warmups, scored = _pilot_warmup_and_scored(pilot_rows, lang)
-        row = min(scored, key=lambda r: (r["duration_s"], r["source_record_id"]))
-        parent_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ-") + str(uuid.uuid4())
-        parent = root / f"v2/smoke/{parent_id}"
+        _, scored = _pilot_warmup_and_scored(pilot_rows, lang)
+        row = min(scored, key=lambda item: (item["duration_s"], item["source_record_id"]))
+        run_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ-") + str(uuid.uuid4())
+        parent = root / f"v2/smoke/{run_id}"
         parent.mkdir(mode=0o700, parents=True, exist_ok=False)
-        code, _, _ = execute_session(root, plan, driver, sink, category="smoke", session_parent=parent,
-                                 lang=lang, scored_rows=[row], warmup_rows=[], settle_s=3,
-                                 deadline_base_s=15, smoke=True,
-                                 operator_confirm=True,
-                                 attempt_no=_attempt_count(root, "v2/smoke", lang) + 1,
-                                 fixture_session=fixture_session)
-        return 0 if code == 0 else code
-    finally:
-        fcntl.flock(lock, fcntl.LOCK_UN)
-        os.close(lock)
+        code, _, rows = execute_session(root, plan, driver, sink, category="smoke", session_parent=parent,
+                                        lang=lang, scored_rows=[row], warmup_rows=[], settle_s=3,
+                                        deadline_base_s=15, smoke=True, operator_confirm=True,
+                                        attempt_no=1)
+        result = rows[-1] if rows else {}
+        protocol = {**plan["protocol"], "settle_s": 3, "deadline_base_s": 15}
+        classification = score.v2_attempt_class(result, protocol)
+        passed = code == 0 and result.get("id") == row["id"] and classification["class"] == "success"
+        timing = score.v2_timing(result, classification)
+        print(f"Outcome: {classification['class']}; status={result.get('status')}; "
+              f"focus_lost={result.get('focus_lost')}; route_lost={result.get('route_lost')}; "
+              f"late_write={result.get('late_write')}; late_mutation={result.get('late_mutation')}; "
+              f"audio={result.get('audio_duration_s')}s; text_changes={result.get('n_changes')}; "
+              f"first_wait_ms={timing['wait_first_ms']}; final_wait_ms={timing['wait_final_ms']}")
+        if passed:
+            print(f"Transcript: {result.get('final_text', '')}\nReference: {row.get('reference', '')}")
+        print("TYPELESS_SMOKE_PASS" if passed else "TYPELESS_SMOKE_FAIL")
+        return 0 if passed else (code or 1)
 
 
-def pilot(workdir: Path, *, fixture_build=None, fixture_app=None,
-          fixture_hardware=None, fixture_session=None) -> int:
+def pilot(workdir: Path) -> int:
     root = private_directory(workdir)
-    plan, driver, sink = validate_plan(root, fixture_build=fixture_build,
-                                       fixture_app=fixture_app, fixture_hardware=fixture_hardware)
-    lock = workspace_lock(root)
-    try:
+    with locked_workspace(root):
+        plan, driver, sink = validate_plan(root)
         ensure_dir(root, "v2/pilot")
+        previous_sessions = _load_sessions(root, "v2/pilot", plan["fingerprint"], allow_unsealed=True)
         pilot_rows = read_jsonl(root / "v2/pilot-samples.jsonl")
-        cycle_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ-") + str(uuid.uuid4())
-        cycle = root / f"v2/pilot/{cycle_id}"
-        cycle.mkdir(mode=0o700, parents=True, exist_ok=False)
-        cycle_info = {"cycle_id": cycle_id, "started_utc": utc_now(), "fingerprint": plan["fingerprint"],
-                      "sessions": [], "complete": False}
-        atomic_write(root, f"v2/pilot/{cycle_id}/cycle.json", json_bytes(cycle_info))
+        run_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ-") + str(uuid.uuid4())
+        run = root / f"v2/pilot/{run_id}"
+        run.mkdir(mode=0o700, parents=True, exist_ok=False)
         for lang in ("en", "zh"):
             warmups, scored = _pilot_warmup_and_scored(pilot_rows, lang)
-            session_parent = cycle / lang
-            attempt_no = _attempt_count(root, "v2/pilot", lang) + 1
-            session_parent.mkdir(mode=0o700)
-            code, _, _ = execute_session(root, plan, driver, sink, category="pilot", session_parent=cycle,
-                                     lang=lang, scored_rows=scored, warmup_rows=warmups,
-                                     settle_s=15, deadline_base_s=60, operator_confirm=True,
-                                     attempt_no=attempt_no, fixture_session=fixture_session)
-            cycle_info["sessions"].append({"lang": lang, "exit_status": code})
+            attempt_no = 1 + sum(session["lang"] == lang for session in previous_sessions)
+            code, _, _ = execute_session(root, plan, driver, sink, category="pilot", session_parent=run,
+                                         lang=lang, scored_rows=scored, warmup_rows=warmups,
+                                         settle_s=15, deadline_base_s=60, operator_confirm=True,
+                                         attempt_no=attempt_no)
             if code != 0:
-                cycle_info.update({"finished_utc": utc_now(), "complete": False})
-                atomic_write(root, f"v2/pilot/{cycle_id}/cycle.json", json_bytes(cycle_info), replace=True)
                 return code
-        cycle_info.update({"finished_utc": utc_now(), "complete": True})
-        atomic_write(root, f"v2/pilot/{cycle_id}/cycle.json", json_bytes(cycle_info), replace=True)
         return 0
-    finally:
-        fcntl.flock(lock, fcntl.LOCK_UN)
-        os.close(lock)
 
 
-def _latest_complete_pilot(root: Path, fingerprint: str) -> tuple[Path, dict] | None:
-    cycles = []
-    for directory in _child_directories(root, "v2/pilot"):
-        path = safe_file(root, (directory.relative_to(root) / "cycle.json").as_posix())
-        if not path.exists():
-            continue
-        try:
-            info = json.loads(path.read_text())
-            sessions = info.get("sessions", []) if isinstance(info, dict) else None
-            if (isinstance(sessions, list) and len(sessions) == 2
-                    and info.get("complete") is True and info.get("fingerprint") == fingerprint
-                    and all(isinstance(r, dict) for r in sessions)
-                    and {r.get("lang") for r in sessions} == {"en", "zh"}
-                    and all(r.get("exit_status") == 0 for r in sessions)):
-                cycles.append((directory.name, directory, info))
-        except (OSError, json.JSONDecodeError):
-            continue
-    if not cycles:
-        return None
-    _, path, info = max(cycles, key=lambda x: (x[0], x[1].name))
-    return path, info
+def _latest_pilot(root: Path) -> Path | None:
+    runs = _child_directories(root, "v2/pilot")
+    return max(runs, key=lambda path: path.name) if runs else None
 
 
-def _latest_pilot_cycle(root: Path) -> tuple[Path, dict] | None:
-    cycles = []
-    for directory in _child_directories(root, "v2/pilot"):
-        path = safe_file(root, (directory.relative_to(root) / "cycle.json").as_posix())
-        try:
-            info = json.loads(path.read_text()) if path.exists() else {"complete": False}
-        except (OSError, json.JSONDecodeError):
-            info = {"complete": False}
-        cycles.append((directory.name, directory, info))
-    if not cycles:
-        return None
-    _, path, info = max(cycles, key=lambda x: (x[0], x[1].name))
-    return path, info
-
-
-def _session_rows(path: Path) -> list[dict]:
-    result = path / "results.jsonl"
-    return read_jsonl(result) if result.is_file() else []
-
-
-def _read_pilot_cycle(root: Path, cycle: Path, pilot_rows: list[dict]) -> tuple[list[dict], list[str]]:
-    failures = []
-    rows = []
-    cycle_rel = (cycle.relative_to(root) / "cycle.json").as_posix()
-    cycle_path = safe_file(root, cycle_rel)
-    try:
-        cycle_info = json.loads(cycle_path.read_text()) if cycle_path.is_file() else {}
-    except (OSError, json.JSONDecodeError):
-        cycle_info = {}
-    if (not isinstance(cycle_info, dict) or cycle_info.get("cycle_id") != cycle.name
-            or cycle_info.get("complete") is not True):
-        failures.append("pilot cycle metadata is missing or inconsistent")
-    session_rows = cycle_info.get("sessions", []) if isinstance(cycle_info, dict) else []
-    if (not isinstance(session_rows, list) or len(session_rows) != 2
-            or {s.get("lang") for s in session_rows if isinstance(s, dict)} != {"en", "zh"}
-            or any(not isinstance(s, dict) or s.get("exit_status") != 0 for s in session_rows)):
-        failures.append("pilot cycle does not contain exactly two successful language sessions")
-    session_ids = set()
+def _read_pilot_run(root: Path, run: Path, pilot_rows: list[dict], fingerprint: str):
+    failures, rows, hashes = set(), [], {}
+    sessions = _load_sessions(root, "v2/pilot", fingerprint, run_id=run.name)
     for lang in ("en", "zh"):
-        session = cycle / lang
-        session_rel = (session.relative_to(root)).as_posix()
-        result_path = safe_file(root, f"{session_rel}/results.jsonl")
-        meta_path = safe_file(root, f"{session_rel}/session.json")
-        records = []
-        meta = None
-        try:
-            records = read_jsonl(result_path) if result_path.is_file() else []
-        except (OSError, ValueError, json.JSONDecodeError) as e:
-            failures.append(f"{lang}: results cannot be read ({type(e).__name__})")
-        if not meta_path.is_file():
-            failures.append(f"{lang}: session metadata is missing")
-        else:
-            try:
-                meta = json.loads(meta_path.read_text())
-            except (OSError, json.JSONDecodeError):
-                failures.append(f"{lang}: session metadata cannot be read")
-            if isinstance(meta, dict):
-                if (meta.get("exit_status") != 0 or not result_path.is_file()
-                        or meta.get("run_id") != cycle.name or meta.get("phase") != "pilot"
-                        or meta.get("plan_fingerprint") != cycle_info.get("fingerprint")
-                        or meta.get("language") != lang or meta.get("warmup_count") != 3
-                        or meta.get("scored_count") != 5):
-                    failures.append(f"{lang}: session provenance or completion metadata is invalid")
-                if not isinstance(meta.get("session_id"), str) or not meta.get("session_id"):
-                    failures.append(f"{lang}: session UUID is missing")
-                elif meta["session_id"] in session_ids:
-                    failures.append("pilot language sessions share a session UUID")
-                else:
-                    session_ids.add(meta["session_id"])
-                if not isinstance(meta.get("attempt"), int) or isinstance(meta.get("attempt"), bool) or meta["attempt"] < 1:
-                    failures.append(f"{lang}: attempt number is invalid")
-                if result_path.is_file() and meta.get("results_sha256") != sha256(result_path):
-                    failures.append(f"{lang}: pilot results changed after the session completed")
-            else:
-                failures.append(f"{lang}: session metadata is invalid")
-        expected_warm, expected_scored = _pilot_warmup_and_scored(pilot_rows, lang)
-        expected_order = [("warmup", r["id"]) for r in expected_warm] + [("scored", r["id"]) for r in expected_scored]
-        expected_items = {(phase, item["id"]): item for phase, group in (("warmup", expected_warm), ("scored", expected_scored))
-                          for item in group}
-        seen = []
-        attempt_no = meta.get("attempt") if isinstance(meta, dict) else None
-        session_id = meta.get("session_id") if isinstance(meta, dict) else None
-        for r in records:
-            if not isinstance(r, dict):
-                failures.append(f"{lang}: result row is not an object")
-                continue
-            pair = (r.get("phase"), r.get("id"))
-            if not all(isinstance(value, str) for value in pair):
-                failures.append(f"{lang}: result phase or ID is malformed")
-                continue
-            seen.append(pair)
-            item = expected_items.get(pair)
-            if item is None:
-                failures.append(f"{lang}: unexpected row {pair}")
-                continue
-            if (r.get("source_record_id") != item.get("source_record_id")
-                    or r.get("lang") != lang or r.get("run_id") != cycle.name
-                    or r.get("session_id") != session_id or r.get("attempt") != attempt_no):
-                failures.append(f"{lang}: {pair[1]} result provenance does not match its session")
-            try:
-                c = score.v2_attempt_class(r, PILOT_PROTOCOL)
-            except (KeyError, TypeError, ValueError):
-                failures.append(f"{lang}: {pair[1]} result fields are malformed")
-                continue
-            if pair[0] == "warmup" and c["class"] != "warmup_success":
-                failures.append(f"{lang}: warm-up {pair[1]} did not complete ({c['class']})")
-            if pair[0] == "scored" and c["class"] != "success":
-                failures.append(f"{lang}: pilot {pair[1]} did not complete ({c['class']})")
-            if c["class"] in ("warmup_success", "success"):
-                duration = r.get("audio_duration_s")
-                expected_duration = item.get("duration_s")
-                if (not isinstance(duration, (int, float)) or isinstance(duration, bool)
-                        or not isinstance(expected_duration, (int, float)) or isinstance(expected_duration, bool)
-                        or duration <= 0 or abs(duration - expected_duration) > 0.001):
-                    failures.append(f"{lang}: {pair[1]} audio duration differs from the pinned manifest")
-                else:
-                    stop = r["t_stop"]
-                    audio_start = r["t_audio_start"]
-                    final_time = r["t_last"]
-                    expected_deadline = stop + round((STATIC_PROTOCOL["deadline_base_s"] + duration) * 1e9)
-                    expected_content_end = audio_start + round((STATIC_PROTOCOL["pre_silence_s"] + duration) * 1e9)
-                    expected_observe_end = max(final_time, stop) + 15_000_000_000
-                    if abs(r["deadline"] - expected_deadline) > 1_000_000:
-                        failures.append(f"{lang}: {pair[1]} deadline does not match the protocol")
-                    if abs(r["t_content_end_est"] - expected_content_end) > 1_000_000:
-                        failures.append(f"{lang}: {pair[1]} content-end estimate does not match the protocol")
-                    if abs(r["observe_end"] - expected_observe_end) > 1_000_000:
-                        failures.append(f"{lang}: {pair[1]} observation window is not max(t_last,t_stop)+15s")
-                events = r.get("event_timing")
-                if not isinstance(events, list):
-                    failures.append(f"{lang}: {pair[1]} event trail is missing")
-                    events = []
-                event_times = []
-                for index, event in enumerate(events):
-                    if (not isinstance(event, dict) or not set(event).issubset(EVENT_ALLOWLIST)
-                            or event.get("event") not in {"start", "text", "clear", "mark", "focus"}
-                            or event.get("seq") != index or not isinstance(event.get("t"), int)
-                            or isinstance(event.get("t"), bool)):
-                        failures.append(f"{lang}: {pair[1]} event trail is malformed")
-                        continue
-                    event_times.append(event["t"])
-                    if (event.get("event") == "text"
-                            and (not isinstance(event.get("text_length"), int)
-                                 or isinstance(event.get("text_length"), bool)
-                                 or event["text_length"] < 0)):
-                        failures.append(f"{lang}: {pair[1]} text event has no safe length")
-                    if (event.get("event") == "focus"
-                            and not isinstance(event.get("focus"), bool)):
-                        failures.append(f"{lang}: {pair[1]} focus event is malformed")
-                    if (event.get("event") == "focus" and event.get("t", 0) <= r.get("observe_end", 0)
-                            and event.get("focus") is False):
-                        failures.append(f"{lang}: {pair[1]} lost focus during the measured session")
-                if event_times != sorted(event_times):
-                    failures.append(f"{lang}: {pair[1]} event trail is not time ordered")
-                valid_events = [e for e in events if isinstance(e, dict) and isinstance(e.get("t"), int)
-                                and not isinstance(e.get("t"), bool) and e.get("event") == "text"]
-                keydown = r.get("t_keydown")
-                stop = r.get("t_stop")
-                observe_end = r.get("observe_end")
-                if all(isinstance(t, int) and not isinstance(t, bool) for t in (keydown, stop, observe_end)):
-                    if sum(keydown <= e["t"] <= observe_end for e in valid_events) != r.get("n_changes"):
-                        failures.append(f"{lang}: {pair[1]} text event count differs from n_changes")
-                    if sum(e["t"] < stop for e in valid_events if e["t"] >= keydown) != r.get("n_changes_before_stop"):
-                        failures.append(f"{lang}: {pair[1]} pre-stop change count is inconsistent")
-                    if sum(e["t"] < keydown for e in valid_events) != r.get("n_changes_before_keydown"):
-                        failures.append(f"{lang}: {pair[1]} pre-keydown change count is inconsistent")
-                    if sum(e["t"] > observe_end for e in valid_events) != r.get("late_changes_after_observe"):
-                        failures.append(f"{lang}: {pair[1]} post-observation change count is inconsistent")
-            if pair[0] == "scored":
-                calibrations = r.get("calibration")
-                if not isinstance(calibrations, dict):
-                    failures.append(f"{lang}: {pair[1]} settle calibration is missing")
-                    calibrations = {}
-                text_events = [e for e in r.get("event_timing", [])
-                               if isinstance(e, dict) and e.get("event") == "text"
-                               and isinstance(e.get("t"), int) and not isinstance(e.get("t"), bool)]
-                stop = r.get("t_stop")
-                final_time = r.get("t_last")
-                end15 = r.get("observe_end")
-                for settle in (3, 5, 10):
-                    cal = calibrations.get(str(settle))
-                    if not isinstance(cal, dict):
-                        failures.append(f"{lang}: {pair[1]} has no {settle}s settle replay")
-                        continue
-                    if cal.get("same_as_15s") is not True:
-                        failures.append(f"{lang}: {pair[1]} changed after {settle}s; later mutation at "
-                                        f"{cal.get('last_mutation_after_short_ms')} ms after stop")
-                    if not isinstance(stop, int) or not isinstance(final_time, int) or not isinstance(end15, int):
-                        continue
-                    last_before_stop = max([stop] + [e["t"] for e in text_events if e["t"] <= stop])
-                    short_end = max(last_before_stop, stop) + settle * 1_000_000_000
-                    for event in text_events:
-                        if stop < event["t"] <= short_end:
-                            short_end = max(event["t"], stop) + settle * 1_000_000_000
-                    short_observe_end = cal.get("short_observe_end")
-                    if (not isinstance(short_observe_end, int) or isinstance(short_observe_end, bool)
-                            or abs(short_observe_end - short_end) > 1_000_000):
-                        failures.append(f"{lang}: {pair[1]} {settle}s replay has an incorrect observation boundary")
-                    later = [e["t"] for e in text_events if short_end < e["t"] <= end15]
-                    expected_late_ms = (later[-1] - stop) / 1e6 if later else None
-                    recorded_late_ms = cal.get("last_mutation_after_short_ms")
-                    if (recorded_late_ms is None) != (expected_late_ms is None) or (
-                            recorded_late_ms is not None and
-                            (not isinstance(recorded_late_ms, (int, float)) or isinstance(recorded_late_ms, bool)
-                             or abs(recorded_late_ms - expected_late_ms) > 0.001)):
-                        failures.append(f"{lang}: {pair[1]} {settle}s replay mutation time is inconsistent")
-                    if cal.get("short_text_length") != len(str(r.get("final_text") or "").encode("utf-8")):
-                        failures.append(f"{lang}: {pair[1]} {settle}s text differs in length from the 15s output")
-                    final_mutation_ms = cal.get("final_last_mutation_ms")
-                    if (not isinstance(final_mutation_ms, (int, float)) or isinstance(final_mutation_ms, bool)
-                            or abs(final_mutation_ms - (final_time - stop) / 1e6) > 0.001):
-                        failures.append(f"{lang}: {pair[1]} {settle}s replay final mutation time is inconsistent")
-            rows.append(r)
-        if seen != expected_order or len(set(seen)) != len(seen):
-            failures.append(f"{lang}: expected exactly 3 warm-ups and 5 pilot IDs")
-    return rows, failures
+        matches = [session for session in sessions if session["lang"] == lang]
+        if len(matches) != 1:
+            failures.add("pilot_session_incomplete")
+            hashes[lang] = None
+            continue
+        session = matches[0]
+        metadata = session["metadata"]
+        hashes[lang] = session["results_sha256"]
+        if not session["sealed"] or metadata.get("exit_status") != 0:
+            failures.add("pilot_receipt_invalid")
+        warmups, scored = _pilot_warmup_and_scored(pilot_rows, lang)
+        expected, _ = phase_manifest(scored, warmups, root, session["path"])
+        if session["manifest"] != expected or len(session["rows"]) != len(expected):
+            failures.add("pilot_row_order_invalid")
+            continue
+        for row, item in zip(session["rows"], expected):
+            if (not isinstance(row.get("audio_duration_s"), (int, float))
+                    or isinstance(row.get("audio_duration_s"), bool)
+                    or not math.isfinite(row["audio_duration_s"])
+                    or abs(row["audio_duration_s"] - item["duration_s"]) > 0.001):
+                failures.add("pilot_audio_duration_invalid")
+            rows.append(row)
+    return rows, sorted(failures), hashes
 
 
-def llmcheck(workdir: Path, *, fixture_build=None, fixture_app=None, fixture_hardware=None) -> int:
+def llmcheck(workdir: Path) -> int:
     root = private_directory(workdir)
-    plan, _, _ = validate_plan(root, fixture_build=fixture_build,
-                               fixture_app=fixture_app, fixture_hardware=fixture_hardware)
-    lock = workspace_lock(root)
-    try:
-        found = _latest_complete_pilot(root, plan["fingerprint"])
-        if not found:
-            print("NOT OK: no complete current pilot cycle")
-            return 1
-        cycle, info = found
+    with locked_workspace(root):
+        plan, _, _ = validate_plan(root)
+        run = _latest_pilot(root)
         pilot_rows = read_jsonl(root / "v2/pilot-samples.jsonl")
+        failures = ["pilot_missing"] if run is None else []
+        attempts, hashes = [], {lang: None for lang in ("en", "zh")}
+        run_id = run.name if run else None
+        if run is not None:
+            try:
+                attempts, failures, hashes = _read_pilot_run(root, run, pilot_rows, plan["fingerprint"])
+            except (TypelessError, OSError, ValueError, TypeError, KeyError, AttributeError):
+                failures = ["pilot_session_malformed"]
+        manifest = [row for row in pilot_rows if row.get("pilot_phase") == "scored"]
+        warmups = [row for row in attempts if row.get("phase") == "warmup"]
+        for row in warmups:
+            if score.v2_attempt_class(row, PILOT_PROTOCOL)["class"] != "warmup_success":
+                failures.append("pilot_attempt_invalid")
         try:
-            attempts, failures = _read_pilot_cycle(root, cycle, pilot_rows)
-        except (TypelessError, OSError, ValueError, TypeError, KeyError, AttributeError) as e:
-            attempts, failures = [], [f"pilot session validation failed ({type(e).__name__})"]
-        manifest = [r for r in pilot_rows if r.get("pilot_phase") == "scored"]
-        scored = [r for r in attempts if r.get("phase") == "scored"]
-        try:
-            report = score.score_v2(manifest, scored, protocol={**plan["protocol"],
-                                                                 "settle_s": plan["protocol"]["pilot_settle_s"]})
-        except (ValueError, TypeError, KeyError, AttributeError) as e:
-            failures.append(f"pilot scoring failed ({type(e).__name__})")
+            report, classified = score.score_v2(
+                manifest, [row for row in attempts if row.get("phase") == "scored"],
+                protocol=PILOT_PROTOCOL, return_classifications=True)
+        except (ValueError, TypeError, KeyError, AttributeError):
+            failures.append("pilot_scoring_invalid")
             report = {"per_lang": {}}
+            classified = []
+        scored = []
+        for row, classification in classified:
+            if classification["class"] != "success":
+                failures.append("pilot_attempt_invalid")
+                continue
+            scored.append(row)
+            calibration = row.get("calibration")
+            if not isinstance(calibration, dict):
+                failures.append("pilot_calibration_invalid")
+                continue
+            if (not isinstance(row.get("t_last"), int) or isinstance(row.get("t_last"), bool)
+                    or not isinstance(row.get("t_stop"), int) or isinstance(row.get("t_stop"), bool)):
+                failures.append("pilot_calibration_invalid")
+                continue
+            for settle in ("3", "5", "10"):
+                cal = calibration.get(settle)
+                if (not isinstance(cal, dict) or cal.get("same_as_15s") is not True
+                        or not isinstance(cal.get("short_observe_end"), int)
+                        or isinstance(cal.get("short_observe_end"), bool)
+                        or not isinstance(cal.get("short_text_length"), int)
+                        or isinstance(cal.get("short_text_length"), bool)
+                        or cal.get("last_mutation_after_short_ms") is not None
+                        or not isinstance(cal.get("final_last_mutation_ms"), (int, float))
+                        or isinstance(cal.get("final_last_mutation_ms"), bool)
+                        or abs(cal["final_last_mutation_ms"]
+                               - (row["t_last"] - row["t_stop"]) / 1e6) > 0.001):
+                    failures.append("pilot_calibration_invalid")
+            if row.get("late_changes_after_observe") != 0 or row.get("late_mutation") is True:
+                failures.append("pilot_late_text")
         language_hints = []
         for lang in ("en", "zh"):
             print(f"\n{lang.upper()} pilot")
-            by_id = {r["id"]: r for r in scored if r.get("lang") == lang}
+            by_id = {row["id"]: row for row in scored if row.get("lang") == lang}
             for item in manifest:
-                if item["lang"] != lang:
-                    continue
-                result = by_id.get(item["id"], {})
-                print(f"{item['id']}\n  output: {result.get('final_text', '')}\n  reference: {item.get('reference', '')}")
-                text = str(result.get("final_text") or "")
-                if lang == "en" and re.search(r"[\u4e00-\u9fff]", text):
-                    language_hints.append(f"{item['id']}: English output contains Han characters; manually review")
-                if lang == "zh" and text.strip() and not re.search(r"[\u4e00-\u9fff]", text):
-                    language_hints.append(f"{item['id']}: Chinese output has no Han characters; manually review")
+                if item["lang"] == lang and item["id"] in by_id:
+                    result = by_id[item["id"]]
+                    print(f"{item['id']}\n  output: {result.get('final_text', '')}\n  reference: {item.get('reference', '')}")
+                    output = str(result.get("final_text") or "")
+                    if lang == "en" and re.search(r"[\u4e00-\u9fff]", output):
+                        language_hints.append(f"{item['id']}: English output contains Han characters")
+                    elif lang == "zh" and output.strip() and not re.search(r"[\u4e00-\u9fff]", output):
+                        language_hints.append(f"{item['id']}: Chinese output has no Han characters")
         print("\nPilot metrics:")
-        print(json.dumps(report.get("per_lang", {}), ensure_ascii=False, indent=2))
+        for lang, metrics in report.get("per_lang", {}).items():
+            quality = metrics["delivered_quality"]["wer_or_cer"]
+            quality_name = "CER" if lang == "zh" else "WER"
+            print(f"{lang}: success {metrics['success_count']}/{metrics['expected_count']}; "
+                  f"{quality_name} {quality if quality is not None else '-'}; "
+                  f"final wait p50 {metrics['final_latency_ms']['p50']} ms")
         if language_hints:
-            print("Language review hints (not automatic quality proof):")
+            print("Manual language review hints:")
             for hint in language_hints:
                 print(f"  {hint}")
-        validation = {"plan_fingerprint": plan["fingerprint"], "cycle_id": info["cycle_id"],
-                      "cycle_path": cycle.name, "results_sha256": {
-                          lang: sha256(cycle / lang / "results.jsonl") if (cycle / lang / "results.jsonl").exists() else None
-                          for lang in ("en", "zh")}, "pass": not failures, "failures": failures,
-                      "language_review_hints": language_hints, "checked_utc": utc_now()}
-        val_path = safe_file(root, "v2/pilot-validation.json")
-        atomic_write(root, "v2/pilot-validation.json", json_bytes(validation), replace=val_path.exists())
+        receipt = {"plan_fingerprint": plan["fingerprint"], "run_id": run_id,
+                   "results_sha256": hashes, "pass": not failures, "reasons": sorted(set(failures))}
+        receipt_path = safe_file(root, "v2/pilot-validation.json")
+        atomic_write(root, "v2/pilot-validation.json", json_bytes(receipt), replace=receipt_path.exists())
         if failures:
-            for failure in failures:
-                print(f"FAIL: {failure}")
+            for reason in sorted(set(failures)):
+                print(f"FAIL: {reason}")
             print("NOT OK")
             return 1
         print("PASS: current complete bilingual pilot passed automated checks; review all text above before run")
         return 0
-    finally:
-        fcntl.flock(lock, fcntl.LOCK_UN)
-        os.close(lock)
 
 
-def _all_main_attempts(root: Path, lang: str) -> list[dict]:
-    rows = []
-    for path in _session_result_paths(root, "v2/main", lang):
-        rows.extend(read_jsonl(path))
-    return rows
+def _session_attempts(sessions: list[dict], lang: str) -> list[dict]:
+    attempts = []
+    for session in sessions:
+        if session["lang"] != lang:
+            continue
+        invalidated = (session["metadata"].get("recovery") or {}).get("invalidated_last_id")
+        for row in session["rows"]:
+            if row.get("id") == invalidated:
+                row = dict(row, late_mutation=True)
+            attempts.append(row)
+    return attempts
 
 
 def _valid_product_ids(rows: list[dict], protocol: dict) -> set[str]:
     valid = set()
     for row in rows:
-        cls = score.v2_attempt_class(row, protocol)["class"]
-        if cls in ("success", "empty", "timeout"):
+        if score.v2_attempt_class(row, protocol)["class"] in ("success", "empty", "timeout"):
             if row["id"] in valid:
                 raise TypelessError(f"duplicate valid product outcome for {row['id']}")
             valid.add(row["id"])
     return valid
 
 
-def run_main(workdir: Path, *, resume: bool, confirm_pilot: bool,
-             fixture_build=None, fixture_app=None, fixture_hardware=None, fixture_session=None) -> int:
-    root = private_directory(workdir)
-    plan, driver, sink = validate_plan(root, fixture_build=fixture_build,
-                                       fixture_app=fixture_app, fixture_hardware=fixture_hardware)
-    if not confirm_pilot:
-        raise TypelessError("full run requires --confirm-pilot after manual review of a current PASS")
-    validation_path = safe_file(root, "v2/pilot-validation.json", required=True)
-    validation = json.loads(validation_path.read_text())
-    if not validation.get("pass") or validation.get("plan_fingerprint") != plan["fingerprint"]:
-        raise TypelessError("full run is blocked: no matching complete PASS from llmcheck")
-    latest = _latest_complete_pilot(root, plan["fingerprint"])
-    if not latest or latest[0].name != validation.get("cycle_id"):
-        raise TypelessError("a newer complete pilot exists; rerun llmcheck before the full run")
-    latest_any = _latest_pilot_cycle(root)
-    if not latest_any or latest_any[0].name != validation.get("cycle_id"):
-        raise TypelessError("a newer incomplete pilot exists; complete and validate a fresh bilingual pilot")
-    for lang in ("en", "zh"):
-        result_path = safe_file(root, f"v2/pilot/{validation['cycle_id']}/{lang}/results.jsonl", required=True)
-        if sha256(result_path) != validation.get("results_sha256", {}).get(lang):
-            raise TypelessError(f"{lang} pilot results changed after llmcheck; rerun pilot validation")
-    has_session = bool(_child_directories(root, "v2/main"))
-    if has_session and not resume:
-        raise TypelessError("results already exist; use --resume after manually resetting Typeless")
-    if resume and not has_session:
-        raise TypelessError("--resume requested but no previous run exists")
-    lock = workspace_lock(root)
+def _recover_interrupted_main(root: Path, plan: dict, session: dict) -> None:
+    run_id, lang, meta = session["run_id"], session["lang"], session["metadata"]
+    if (lang not in ("en", "zh") or meta.get("plan_fingerprint") != plan["fingerprint"]
+            or meta.get("run_id") != run_id or meta.get("phase") != "main"
+            or meta.get("language") != lang):
+        raise TypelessError("unsealed session identity differs from the current plan")
     try:
+        session_id = str(uuid.UUID(meta["session_id"]))
+    except (KeyError, ValueError, TypeError, AttributeError) as error:
+        raise TypelessError("unsealed session UUID is invalid") from error
+    if (meta.get("session_id") != session_id or not isinstance(meta.get("attempt"), int)
+            or isinstance(meta.get("attempt"), bool) or meta["attempt"] < 1
+            or meta.get("warmup_count") != 3):
+        raise TypelessError("unsealed session start receipt is incomplete")
+
+    manifest = session["manifest"]
+    official = [row for row in read_jsonl(root / "v2/samples.jsonl") if row["lang"] == lang]
+    pilot = read_jsonl(root / "v2/pilot-samples.jsonl")
+    warmups, _ = _pilot_warmup_and_scored(pilot, lang)
+    by_id = {row["id"]: row for row in official}
+    scored = []
+    seen = set()
+    for row in manifest:
+        if row.get("phase") == "warmup":
+            continue
+        item = by_id.get(row.get("id"))
+        if item is None or item["id"] in seen:
+            raise TypelessError("unsealed session manifest has unexpected or repeated sample IDs")
+        seen.add(item["id"])
+        scored.append(item)
+    expected_manifest, _ = phase_manifest(scored, warmups, root, session["path"])
+    if manifest != expected_manifest or meta.get("scored_count") != len(scored):
+        raise TypelessError("unsealed session manifest does not match the fixed language plan")
+    if [row["id"] for row in scored] != [row["id"] for row in official if row["id"] in seen]:
+        raise TypelessError("unsealed session scored IDs are not in fixed manifest order")
+
+    snapshot_hash, rows = session["results_sha256"], session["rows"]
+    invalidated = None
+    for index, row in enumerate(rows):
+        expected = manifest[index]
+        classification = score.v2_attempt_class(row, plan["protocol"])
+        if expected["phase"] == "warmup" and classification["class"] not in ("warmup_success", "warmup_failure"):
+            raise TypelessError("unsealed warm-up row has an invalid classification")
+        if expected["phase"] == "scored" and classification["class"] not in ("success", "empty", "timeout", "invalid"):
+            raise TypelessError("unsealed scored row has an invalid classification")
+        if index == len(rows) - 1 and expected["phase"] == "scored" and classification["class"] == "success":
+            invalidated = row["id"]
+
+    recovery = {"status": "recovered" if rows else "abandoned",
+                "snapshot_sha256": snapshot_hash, "recovered_utc": utc_now(),
+                "invalidated_last_id": invalidated}
+    meta.update({"finished_utc": utc_now(), "exit_status": meta.get("exit_status", 130),
+                 "results_sha256": snapshot_hash, "recovery": recovery})
+    metadata_path = safe_file(root, f"v2/main/{run_id}/{lang}/session.json", required=True)
+    atomic_write(root, f"v2/main/{run_id}/{lang}/session.json", json_bytes(meta), replace=True)
+    print(f"recovered interrupted session {run_id}/{lang}: {recovery['status']}; "
+          f"snapshot {snapshot_hash or 'absent'}; invalidated {invalidated or 'none'}")
+
+
+def run_main(workdir: Path, *, resume: bool, confirm_pilot: bool,
+             recover_interrupted: bool = False) -> int:
+    root = private_directory(workdir)
+    if recover_interrupted and not (resume and confirm_pilot):
+        raise TypelessError("--recover-interrupted requires --resume and --confirm-pilot")
+    with locked_workspace(root):
+        plan, driver, sink = validate_plan(root)
+        if not confirm_pilot:
+            raise TypelessError("full run requires --confirm-pilot after manual review of a current PASS")
+        receipt_path = safe_file(root, "v2/pilot-validation.json", required=True)
+        validation = json.loads(receipt_path.read_text())
+        latest = _latest_pilot(root)
+        if (not validation.get("pass") or validation.get("plan_fingerprint") != plan["fingerprint"]
+                or latest is None or validation.get("run_id") != latest.name):
+            raise TypelessError("full run is blocked: latest pilot has no matching PASS")
+        for lang in ("en", "zh"):
+            result_path = safe_file(root, f"v2/pilot/{latest.name}/{lang}/results.jsonl", required=True)
+            if sha256(result_path) != validation.get("results_sha256", {}).get(lang):
+                raise TypelessError(f"{lang} pilot results changed after llmcheck; rerun pilot validation")
+        main_sessions = _load_sessions(root, "v2/main", plan["fingerprint"], allow_unsealed=True)
+        unsealed = [session for session in main_sessions if not session["sealed"]]
+        if unsealed:
+            if not recover_interrupted:
+                raise TypelessError("main session is unsealed; manually stop old processes, then use --resume --recover-interrupted")
+            if len(unsealed) != 1:
+                raise TypelessError("recovery requires exactly one unsealed main session")
+            _recover_interrupted_main(root, plan, unsealed[0])
+            main_sessions = _load_sessions(root, "v2/main", plan["fingerprint"])
+        elif recover_interrupted:
+            raise TypelessError("--recover-interrupted requested but there is no unsealed main session")
+
         official = read_jsonl(root / "v2/samples.jsonl")
         pilot_rows = read_jsonl(root / "v2/pilot-samples.jsonl")
+        prior_runs = _child_directories(root, "v2/main")
+        if prior_runs and not resume:
+            raise TypelessError("main results already exist; use --resume after manually resetting Typeless")
+        if resume and not prior_runs:
+            raise TypelessError("--resume requested but no previous main session exists")
+        existing = {lang: _session_attempts(main_sessions, lang) for lang in ("en", "zh")}
+        todo = {lang: [row for row in official if row["lang"] == lang
+                       and row["id"] not in _valid_product_ids(existing[lang], plan["protocol"])]
+                for lang in ("en", "zh")}
+        if not any(todo.values()):
+            print("all official sample outcomes already recorded")
+            return 0
+
         ensure_dir(root, "v2/main")
-        parent_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ-") + str(uuid.uuid4())
-        parent = root / f"v2/main/{parent_id}"
-        parent.mkdir(mode=0o700, parents=True, exist_ok=False)
+        run_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ-") + str(uuid.uuid4())
+        run = root / f"v2/main/{run_id}"
+        run.mkdir(mode=0o700, parents=True, exist_ok=False)
         for lang in ("en", "zh"):
-            all_rows = _all_main_attempts(root, lang)
-            completed = _valid_product_ids(all_rows, plan["protocol"])
-            scored = [r for r in official if r["lang"] == lang and r["id"] not in completed]
-            if not scored:
-                print(f"{lang}: all official sample outcomes already recorded")
+            if not todo[lang]:
                 continue
             warmups, _ = _pilot_warmup_and_scored(pilot_rows, lang)
-            attempt_no = _attempt_count(root, "v2/main", lang) + 1
-            code, _, rows = execute_session(root, plan, driver, sink, category="main", session_parent=parent,
-                                        lang=lang, scored_rows=scored, warmup_rows=warmups,
-                                        settle_s=3, deadline_base_s=60,
-                                        operator_confirm=True, attempt_no=attempt_no,
-                                        fixture_session=fixture_session)
+            attempt_no = 1 + sum(session["lang"] == lang for session in main_sessions)
+            code, _, _ = execute_session(root, plan, driver, sink, category="main", session_parent=run,
+                                         lang=lang, scored_rows=todo[lang], warmup_rows=warmups,
+                                         settle_s=3, deadline_base_s=60, operator_confirm=True,
+                                         attempt_no=attempt_no)
             if code != 0:
                 return code
         return 0
-    finally:
-        fcntl.flock(lock, fcntl.LOCK_UN)
-        os.close(lock)
 
 
-def _safe_attempt_for_pack(row: dict, item: dict, protocol: dict) -> dict:
-    classification = score.v2_attempt_class(row, protocol)
+def _safe_attempt_for_pack(row: dict, item: dict, classification: dict) -> dict:
     safe = {"id": item["id"], "source_record_id": item["source_record_id"],
             "lang": item["lang"], "phase": "scored", "class": classification["class"],
-            "invalid_reasons": classification["reasons"], "timing_ms": score.v2_timing(row)}
+            "invalid_reasons": classification["reasons"], "timing_ms": score.v2_timing(row, classification)}
     status = row.get("status")
     safe["status"] = status if isinstance(status, str) and status in {"complete", "empty", "timeout", "interrupted"} else "invalid"
     for field in ("run_id", "session_id"):
@@ -1449,12 +1314,15 @@ def _safe_attempt_for_pack(row: dict, item: dict, protocol: dict) -> dict:
         value = row.get(field)
         if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) and value > 0:
             safe[field] = value
-    for field in ("early_output", "pre_content_end_output", "focus_lost", "route_lost", "late_write",
-                  "late_mutation", "changes_before_keydown", "settled", "operator_abort", "driver_fault", "dry_run",
-                  "low_power_mode"):
+    for field in ("focus_lost", "route_lost", "late_write", "late_mutation", "changes_before_keydown",
+                  "settled", "operator_abort", "driver_fault", "dry_run", "low_power_mode"):
         value = row.get(field)
         if isinstance(value, bool):
             safe[field] = value
+    if isinstance(row.get("t_last"), int) and isinstance(row.get("t_stop"), int):
+        safe["early_output"] = row["t_last"] < row["t_stop"]
+    if isinstance(row.get("t_last"), int) and isinstance(row.get("t_content_end_est"), int):
+        safe["pre_content_end_output"] = row["t_last"] < row["t_content_end_est"]
     if isinstance(row.get("thermal_state"), str) and row["thermal_state"] in {"nominal", "fair", "serious", "critical", "unknown"}:
         safe["thermal_state"] = row["thermal_state"]
     if (isinstance(row.get("interference_type"), str)
@@ -1513,47 +1381,43 @@ def _safe_attempt_for_pack(row: dict, item: dict, protocol: dict) -> dict:
     return safe
 
 
-def _export_report(plan: dict, manifest: list[dict], rows: list[dict]) -> dict:
-    return score.score_v2(manifest, [r for r in rows if r.get("phase") == "scored"],
-                          protocol=plan["protocol"])
-
-
-def pack(workdir: Path, *, fixture_build=None, fixture_app=None, fixture_hardware=None) -> Path:
+def pack(workdir: Path) -> Path:
     root = private_directory(workdir)
-    plan, _, _ = validate_plan(root, fixture_build=fixture_build,
-                               fixture_app=fixture_app, fixture_hardware=fixture_hardware)
-    lock = workspace_lock(root)
-    try:
+    with locked_workspace(root):
+        plan, _, _ = validate_plan(root)
         manifest = read_jsonl(root / "v2/samples.jsonl")
-        rows_by_lang = {lang: _all_main_attempts(root, lang) for lang in ("en", "zh")}
-        all_rows = rows_by_lang["en"] + rows_by_lang["zh"]
-        report = _export_report(plan, manifest, all_rows)
+        sessions = _load_sessions(root, "v2/main", plan["fingerprint"])
+        all_rows = _session_attempts(sessions, "en") + _session_attempts(sessions, "zh")
+        scored_rows = [row for row in all_rows if row.get("phase") == "scored"]
+        report, classified = score.score_v2(manifest, scored_rows, protocol=plan["protocol"],
+                                            return_classifications=True)
+        classes = {id(row): classification for row, classification in classified}
         effective = {}
-        for row in all_rows:
-            if row.get("phase") != "scored":
-                continue
-            classification = score.v2_attempt_class(row, plan["protocol"])
+        for row in scored_rows:
+            classification = classes[id(row)]
             if classification["class"] in ("success", "empty", "timeout"):
                 if row["id"] in effective:
                     raise TypelessError(f"duplicate valid product outcome for {row['id']}")
                 effective[row["id"]] = row
-        expected = {r["id"] for r in manifest}
+        expected = {row["id"] for row in manifest}
         if set(effective) != expected:
-            missing = sorted(expected - set(effective))
-            raise TypelessError(f"run is incomplete or has invalid IDs awaiting resume ({len(missing)} missing)")
+            raise TypelessError(f"run is incomplete or has invalid IDs awaiting resume ({len(expected - set(effective))} missing)")
+
         out = root / "v2/other-apps-part6-results.zip"
         if out.exists() or out.is_symlink():
             raise TypelessError(f"refusing to overwrite existing result zip: {out}")
-        manifest_by_id = {r["id"]: r for r in manifest}
         result_rows = []
         for item in manifest:
+            history = [row for row in scored_rows if row.get("id") == item["id"]]
             chosen = effective[item["id"]]
-            history = [r for r in all_rows if r.get("phase") == "scored" and r["id"] == item["id"]]
-            result_rows.append({"id": item["id"], "source_record_id": item["source_record_id"],
-                                "lang": item["lang"], "outcome": _safe_attempt_for_pack(chosen, item, plan["protocol"]),
-                                "invalid_attempts": [_safe_attempt_for_pack(r, item, plan["protocol"]) for r in history
-                                                     if score.v2_attempt_class(r, plan["protocol"])["class"] == "invalid"]})
-        hardware = {k: plan["hardware"].get(k) for k in ("hardware_model", "chip", "memory_bytes", "macos", "macos_build")}
+            result_rows.append({
+                "id": item["id"], "source_record_id": item["source_record_id"], "lang": item["lang"],
+                "outcome": _safe_attempt_for_pack(chosen, item, classes[id(chosen)]),
+                "invalid_attempts": [_safe_attempt_for_pack(row, item, classes[id(row)])
+                                     for row in history if classes[id(row)]["class"] == "invalid"],
+            })
+        hardware = {key: plan["hardware"].get(key)
+                    for key in ("hardware_model", "chip", "memory_bytes", "macos", "macos_build")}
         payload = {
             "about.json": {"schema_version": SCHEMA_VERSION, "protocol": plan["protocol"],
                            "dataset": plan["dataset"], "sample_sha256": plan["sample_sha256"],
@@ -1564,32 +1428,26 @@ def pack(workdir: Path, *, fixture_build=None, fixture_app=None, fixture_hardwar
                            "declarations": plan["declarations"]},
             "results.json": {"rows": result_rows, "report": report},
         }
-        tmp_name = f".other-apps-part6-{uuid.uuid4()}.tmp"
-        tmp = root / "v2" / tmp_name
-        fd = os.open(tmp, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        temporary = root / "v2" / f".other-apps-part6-{uuid.uuid4()}.tmp"
+        fd = os.open(temporary, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
         os.close(fd)
         try:
-            with ZipFile(tmp, "w", compression=ZIP_DEFLATED) as z:
-                for name, obj in payload.items():
-                    z.writestr(name, json_bytes(obj))
-            os.chmod(tmp, 0o600)
-            os.link(tmp, out)
+            with ZipFile(temporary, "w", compression=ZIP_DEFLATED) as archive:
+                for name, value in payload.items():
+                    archive.writestr(name, json_bytes(value))
+            os.chmod(temporary, 0o600)
+            os.link(temporary, out)
         finally:
             try:
-                tmp.unlink()
+                temporary.unlink()
             except FileNotFoundError:
                 pass
-        with ZipFile(out) as z:
-            print("Archive contents:")
-            for name in z.namelist():
-                print(f"  {name}")
-        print(f"Coverage: {len(effective)}/150 ({sum(1 for r in effective.values() if r['lang'] == 'en')}/67 en, "
-              f"{sum(1 for r in effective.values() if r['lang'] == 'zh')}/83 zh)")
+        with ZipFile(out) as archive:
+            print("Archive contents:\n  " + "\n  ".join(archive.namelist()))
+        print(f"Coverage: {len(effective)}/150 ({sum(row['lang'] == 'en' for row in effective.values())}/67 en, "
+              f"{sum(row['lang'] == 'zh' for row in effective.values())}/83 zh)")
         print(f"Review every output and the zip before sharing: {out}")
         return out
-    finally:
-        fcntl.flock(lock, fcntl.LOCK_UN)
-        os.close(lock)
 
 
 def _parse_args(argv=None):
@@ -1603,6 +1461,7 @@ def _parse_args(argv=None):
     parser.add_argument("--lang", choices=("en", "zh"))
     parser.add_argument("--confirm-pilot", action="store_true")
     parser.add_argument("--resume", action="store_true")
+    parser.add_argument("--recover-interrupted", action="store_true")
     parser.add_argument("--account-plan", default="unknown", choices=("pro", "free", "unknown", "other"))
     parser.add_argument("--languages", default="unknown", choices=("en_zh", "en", "zh", "unknown", "other"))
     parser.add_argument("--typeless-input", default="unknown", choices=("system_default", "blackhole", "other", "unknown"))
@@ -1632,7 +1491,8 @@ def main(argv=None) -> int:
         if args.action == "llmcheck":
             return llmcheck(args.workdir)
         if args.action == "run":
-            return run_main(args.workdir, resume=args.resume, confirm_pilot=args.confirm_pilot)
+            return run_main(args.workdir, resume=args.resume, confirm_pilot=args.confirm_pilot,
+                            recover_interrupted=args.recover_interrupted)
         if args.action == "pack":
             pack(args.workdir)
             return 0

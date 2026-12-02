@@ -44,11 +44,9 @@ from pathlib import Path
 
 DATASET = "Andrew0425/AASR-Bench"
 REVISION = "802577d4ee1424653b0152e9e37b7b4a1fa5efbf"
-# HF_ENDPOINT names a Hugging Face mirror, as in huggingface_hub.
-BASE = f"{os.environ.get('HF_ENDPOINT', 'https://huggingface.co').rstrip('/')}/datasets/{DATASET}/resolve/{REVISION}"
+BASE = f"https://huggingface.co/datasets/{DATASET}/resolve/{REVISION}"
 SAMPLE_FIELDS = ("source_record_id", "audio", "language", "scene", "voice_id")
 ATTEMPTS = 4
-V2_BASE = f"https://huggingface.co/datasets/{DATASET}/resolve/{REVISION}"
 MAX_REMOTE_BYTES = 128 * 1024 * 1024
 _V2_AUDIO = re.compile(r"audio/[A-Za-z0-9][A-Za-z0-9_.-]*\.wav\Z")
 
@@ -172,7 +170,7 @@ class _HTTPSRedirect(urllib.request.HTTPRedirectHandler):
 def _read_official(relative: str, limit: int) -> bytes:
     if relative.startswith("/") or "\\" in relative or "?" in relative or "#" in relative:
         raise ValueError(f"unsafe dataset path: {relative!r}")
-    url = V2_BASE + "/" + relative
+    url = BASE + "/" + relative
     request = urllib.request.Request(url, headers={"User-Agent": "E1-Typeless-Benchmark/2"})
     opener = urllib.request.build_opener(_HTTPSRedirect())
     with opener.open(request, timeout=60) as response:
@@ -184,7 +182,10 @@ def _read_official(relative: str, limit: int) -> bytes:
     return data
 
 
-def _atomic_bytes(root: Path, relative: str, data: bytes, expected_sha256: str | None = None) -> Path:
+def _atomic_bytes(root: Path, relative: str, data: bytes, expected_sha256: str | None = None,
+                  validate=None) -> Path:
+    if expected_sha256 and hashlib.sha256(data).hexdigest() != expected_sha256:
+        raise ValueError(f"SHA-256 mismatch for {relative}")
     dest = _checked_path(root, relative, create_parent=True)
     fd, temporary = tempfile.mkstemp(prefix=".e1-", suffix=".part", dir=dest.parent)
     temp = Path(temporary)
@@ -194,8 +195,8 @@ def _atomic_bytes(root: Path, relative: str, data: bytes, expected_sha256: str |
             handle.write(data)
             handle.flush()
             os.fsync(handle.fileno())
-        if expected_sha256 and hashlib.sha256(data).hexdigest() != expected_sha256:
-            raise ValueError(f"SHA-256 mismatch for {relative}")
+        if validate:
+            validate(temp)
         if dest.is_symlink() or (dest.exists() and not dest.is_file()):
             raise ValueError(f"unsafe cache destination: {dest}")
         os.replace(temp, dest)
@@ -278,26 +279,15 @@ def fetch_v2(sample_path: Path, audio_root: Path, out_path: Path, *, metadata_by
     # Metadata stays under a dedicated pinned cache directory, with all generated
     # files validated against this same root.
     cache_root = audio_root.parent
-    if metadata_bytes is None:
-        meta_path = _checked_path(cache_root, "data/benchmark.jsonl", create_parent=True)
-        if meta_path.exists():
-            metadata_bytes = meta_path.read_bytes()
-            if len(metadata_bytes) > MAX_REMOTE_BYTES:
-                raise ValueError("cached metadata exceeds 128 MiB")
-        else:
-            metadata_bytes = (fetcher or _read_official)("data/benchmark.jsonl", MAX_REMOTE_BYTES)
-            _atomic_bytes(cache_root, "data/benchmark.jsonl", metadata_bytes)
-    if checksums_bytes is None:
-        sum_path = _checked_path(cache_root, "metadata/sha256sums.txt", create_parent=True)
-        if sum_path.exists():
-            checksums_bytes = sum_path.read_bytes()
-            if len(checksums_bytes) > MAX_REMOTE_BYTES:
-                raise ValueError("cached checksum metadata exceeds 128 MiB")
-        else:
-            checksums_bytes = (fetcher or _read_official)("metadata/sha256sums.txt", MAX_REMOTE_BYTES)
-            _atomic_bytes(cache_root, "metadata/sha256sums.txt", checksums_bytes)
-    if len(metadata_bytes) > MAX_REMOTE_BYTES or len(checksums_bytes) > MAX_REMOTE_BYTES:
-        raise ValueError("pinned dataset metadata exceeds 128 MiB")
+    def pinned_file(relative: str, supplied: bytes | None) -> bytes:
+        data = supplied if supplied is not None else (fetcher or _read_official)(relative, MAX_REMOTE_BYTES)
+        if len(data) > MAX_REMOTE_BYTES:
+            raise ValueError(f"pinned metadata exceeds {MAX_REMOTE_BYTES} bytes: {relative}")
+        _atomic_bytes(cache_root, relative, data)
+        return data
+
+    metadata_bytes = pinned_file("data/benchmark.jsonl", metadata_bytes)
+    checksums_bytes = pinned_file("metadata/sha256sums.txt", checksums_bytes)
 
     remote_rows = [json.loads(line) for line in metadata_bytes.decode("utf-8").splitlines() if line.strip()]
     remote: dict[str, dict] = {}
@@ -350,29 +340,7 @@ def fetch_v2(sample_path: Path, audio_root: Path, out_path: Path, *, metadata_by
         payload = (fetcher or _read_official)(rel, MAX_REMOTE_BYTES)
         if len(payload) > MAX_REMOTE_BYTES:
             raise ValueError(f"dataset file exceeds {MAX_REMOTE_BYTES} bytes")
-        if hashlib.sha256(payload).hexdigest() != digest:
-            raise ValueError(f"SHA-256 mismatch for {rel}")
-        # Validate the WAV in a private temporary file before atomically replacing
-        # a stale cache entry.
-        dest = _checked_path(cache_root, rel, create_parent=True)
-        fd, name = tempfile.mkstemp(prefix=".e1-", suffix=".part", dir=dest.parent)
-        temp = Path(name)
-        try:
-            os.fchmod(fd, 0o600)
-            with os.fdopen(fd, "wb") as f:
-                f.write(payload)
-                f.flush()
-                os.fsync(f.fileno())
-            wav_seconds_checked(temp)
-            if dest.is_symlink() or (dest.exists() and not dest.is_file()):
-                raise ValueError(f"unsafe cache destination: {dest}")
-            os.replace(temp, dest)
-        except BaseException:
-            try:
-                temp.unlink()
-            except FileNotFoundError:
-                pass
-            raise
+        _atomic_bytes(cache_root, rel, payload, digest, wav_seconds_checked)
 
     with cf.ThreadPoolExecutor(max_workers=8) as pool:
         list(pool.map(obtain, todo))

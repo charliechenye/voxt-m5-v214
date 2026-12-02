@@ -203,7 +203,9 @@ final class Runner {
     private var sink: SinkLink!
     private var player: AudioPlayer?
     private var poster: HotkeyPoster?
+#if !TYPELESS_ONLY
     private var sampler: MemorySampler?
+#endif
     private var out: LineAppender!
     private var meta: LineAppender!
     private var strictOut: StrictResultWriter?
@@ -211,7 +213,6 @@ final class Runner {
     private var dictationOpen = false
     private var selectedPlaybackDeviceID: AudioDeviceID?
     private var expectedInputDeviceID: AudioDeviceID?
-    private var lastDeviceCheck: UInt64 = 0
     private var lastAbortStatus: Int32 = 0
 
     init(options: RunOptions) {
@@ -266,12 +267,26 @@ final class Runner {
                             strict: options.strict, expectedPID: options.strict ? Int32(options.sinkPID) : nil)
         try sink.send("ping")
         if options.strict {
-            if try sink.send("status").hasSuffix("key=0") {
+            if !(try sink.send("status")).hasSuffix("key=1") {
                 _ = try sink.send("focus")
             }
-            guard try sink.send("status").hasSuffix("key=1") else {
+            let focusDeadline = MachClock.now() + MachClock.seconds(2)
+            var focused = false
+            while MachClock.now() <= focusDeadline {
+                if try sink.send("status").hasSuffix("key=1") {
+                    focused = true
+                    break
+                }
+                usleep(50_000)
+            }
+            guard focused else {
                 throw E1Error("the new E1 Sink window did not receive initial focus")
             }
+            try sink.poll()
+            if sink.events.contains(where: { $0.kind == .text }) {
+                throw E1Error("E1 Sink contained startup text before this session; refusing to clear unowned output")
+            }
+            sink.consume(through: sink.events.count - 1)
         }
 
         var device: AudioDevice?
@@ -299,12 +314,14 @@ final class Runner {
                               + "System Settings > Privacy & Security > Accessibility")
             }
             let poster = try HotkeyPoster(hotkey: options.hotkey)
-            installInterruptHandler(poster, player: player)
+            installInterruptHandler(poster, player: player, strict: options.strict)
             self.poster = poster
         }
+#if !TYPELESS_ONLY
         if !options.strict, let app = options.memApp, let memOut = options.memOut {
             sampler = try MemorySampler(appName: app, hz: options.memHz, outPath: memOut)
         }
+#endif
 
         if options.strict {
             _ = try strictPath(options.outPath, workspaceRoot: options.workspaceRoot, expectFile: false)
@@ -315,10 +332,12 @@ final class Runner {
             meta.append(runMetadata(device: device, total: segments.count, todo: todo.count))
         }
 
+#if !TYPELESS_ONLY
         if let sampler {
             sampler.start()
             try sampler.requireTarget()
         }
+#endif
         var status: Int32 = 0
         var done = 0
         for (index, segment) in todo.enumerated() {
@@ -346,7 +365,9 @@ final class Runner {
                 break
             }
         }
+#if !TYPELESS_ONLY
         sampler?.stop()
+#endif
         player?.stop()
         if !options.strict {
             meta.append(["run_id": runID, "event": "end", "finished_utc": ISO8601DateFormatter().string(from: Date()),
@@ -473,11 +494,13 @@ final class Runner {
         }
 
         if options.strict {
-            try checkStrictState(forceDeviceCheck: true)
+            try checkStrictState()
             let afterClear = sink.events.filter { $0.kind == .text && $0.t > clearT }.count
             if afterClear > 0 {
+                row["late_changes_prev"] = lateBeforeClear + afterClear
                 row["changes_before_keydown"] = true
                 row["n_changes_before_keydown"] = afterClear
+                row["late_write"] = true
                 throw RunAbort(status: 3, reason: "text changed after clear and before key-down; segment attribution is unsafe",
                                kind: "late_write", focusLost: false, routeLost: false)
             }
@@ -486,13 +509,13 @@ final class Runner {
         let tKeydown = try startDictation()
         dictationOpen = true
         row["t_keydown"] = tKeydown
-        if options.strict { try checkStrictState(forceDeviceCheck: true) }
+        if options.strict { try checkStrictState() }
         let (tAudioStart, tAudioEnd) = try play(audio)
         row["t_audio_start"] = tAudioStart
         row["t_audio_end"] = tAudioEnd
         let contentEnd = tAudioStart + MachClock.seconds(preSilenceSeconds + audio.wavDuration)
         row["t_content_end_est"] = contentEnd
-        if options.strict { try checkStrictState(forceDeviceCheck: true) }
+        if options.strict { try checkStrictState() }
         let (tStop, tEndKeydown) = try stopDictation()
         dictationOpen = false
         row["t_stop"] = tStop
@@ -501,13 +524,20 @@ final class Runner {
 
         let deadline = tStop + MachClock.seconds(options.deadlineBaseSeconds + audio.wavDuration)
         row["deadline"] = deadline
-        let result = options.settleSeconds > 0
-            ? try waitForSettle(after: tKeydown, stop: tStop, deadline: deadline)
-            : (deadline, false)
-        let end = result.0
+        let result: SettleResult
+        if options.strict {
+            result = try waitForSettle(after: tKeydown, stop: tStop, deadline: deadline)
+        } else if options.settleSeconds > 0 {
+            let (legacyEnd, completed) = try waitForLegacySettle(after: tKeydown, stop: tStop, deadline: deadline)
+            result = SettleResult(state: completed ? .settled : .deadlineTimeout,
+                                  observeEnd: legacyEnd, text: "", lastMutation: nil)
+        } else {
+            result = SettleResult(state: .deadlineTimeout, observeEnd: deadline, text: "", lastMutation: nil)
+        }
+        let end = result.observeEnd
         MachClock.sleep(until: end)
         row["observe_end"] = end
-        row["settled"] = result.1
+        row["settled"] = result.state == .settled
         // The reply comes after the sink's main thread logged the mark, so every
         // change made before the end of observation is in the log by then.
         try sink.send("mark \(segment.id) end")
@@ -547,7 +577,7 @@ final class Runner {
         if isBlank(finalText) {
             row["status"] = "empty"
         } else if options.strict {
-            row["status"] = result.1 ? "complete" : "timeout"
+            row["status"] = result.state == .settled ? "complete" : "timeout"
         } else if let tLast, tLast + MachClock.seconds(stillWritingSeconds) > end {
             row["status"] = "timeout"
         } else {
@@ -557,12 +587,17 @@ final class Runner {
         if options.strict && options.settleSeconds == 15, let tLast {
             var calibration: [String: Any] = [:]
             for shortSettle in [3, 5, 10] {
-                let short = settleSnapshot(changes, stop: tStop, seconds: shortSettle)
-                let later = changes.filter { $0.t > short.end }
+                let short = settleDecision(
+                    events: changes.compactMap { event in
+                        guard let text = event.text else { return nil }
+                        return TextChange(t: event.t, text: text)
+                    }, tStop: tStop, deadline: deadline,
+                    settleNs: MachClock.seconds(Double(shortSettle)), observedThrough: deadline)
+                let later = changes.filter { $0.t > short.observeEnd }
                 calibration[String(shortSettle)] = [
-                    "same_as_15s": short.text == finalText && later.isEmpty,
+                    "same_as_15s": short.state == .settled && short.text == finalText && later.isEmpty,
                     "short_text_length": short.text.utf8.count,
-                    "short_observe_end": short.end,
+                    "short_observe_end": short.observeEnd,
                     "last_mutation_after_short_ms": later.last.map { (Double($0.t) - Double(tStop)) / 1e6 } as Any? ?? NSNull(),
                     "final_last_mutation_ms": (Double(tLast) - Double(tStop)) / 1e6,
                 ]
@@ -576,51 +611,50 @@ final class Runner {
                            kind: lost ? "focus_lost" : "late_write", focusLost: lost, routeLost: false)
         }
 
+#if !TYPELESS_ONLY
         if let sampler {
             let memory = sampler.window(from: tKeydown, to: end)
             row["mem_peak_phys_footprint"] = memory.peak.map { $0 as Any } ?? NSNull()
             row["mem_samples"] = memory.samples
             row["mem_read_failures"] = memory.failures
         }
+#endif
     }
 
-    /// The time observation can end: when the field holds text that has not changed
-    /// for settleSeconds and the stop key is at least that long past, else the deadline.
-    private func waitForSettle(after tKeydown: UInt64, stop tStop: UInt64, deadline: UInt64) throws -> (UInt64, Bool) {
+    /// Poll to the stable boundary or the fixed protocol deadline.
+    private func waitForSettle(after tKeydown: UInt64, stop tStop: UInt64,
+                               deadline: UInt64) throws -> SettleResult {
         let settle = MachClock.seconds(options.settleSeconds)
         while true {
             if options.strict { try checkStrictState() }
             try sink.poll()
             let now = MachClock.now()
-            if !options.strict && now >= deadline { return (deadline, false) }
-            if let last = sink.events.last(where: { $0.kind == .text && $0.t >= tKeydown }), !isBlank(last.text ?? ""),
-               now >= max(last.t, tStop) + settle {
-                let target = max(last.t, tStop) + settle
-                let completed = options.strict ? target <= deadline : target < deadline
-                return (options.strict ? target : now, completed)
+            let events = sink.events.compactMap { event -> TextChange? in
+                guard event.kind == .text, event.t >= tKeydown, let text = event.text else { return nil }
+                return TextChange(t: event.t, text: text)
             }
-            if now >= deadline { return (deadline, false) }
+            let result = settleDecision(events: events, tStop: tStop, deadline: deadline,
+                                        settleNs: settle, observedThrough: now)
+            if result.state != .pending { return result }
             usleep(50_000)
         }
     }
 
-    private func settleSnapshot(_ changes: [SinkEvent], stop tStop: UInt64, seconds: Int) -> (text: String, end: UInt64) {
-        let settle = MachClock.seconds(Double(seconds))
-        var text = ""
-        var lastAtOrBeforeStop = tStop
-        let later: [SinkEvent]
-        for event in changes where event.t <= tStop {
-            text = event.text ?? ""
-            lastAtOrBeforeStop = event.t
+    /// Preserve the existing non-Typeless settle behavior.
+    private func waitForLegacySettle(after tKeydown: UInt64, stop tStop: UInt64,
+                                     deadline: UInt64) throws -> (UInt64, Bool) {
+        let settle = MachClock.seconds(options.settleSeconds)
+        while true {
+            try sink.poll()
+            let now = MachClock.now()
+            if now >= deadline { return (deadline, false) }
+            if let last = sink.events.last(where: { $0.kind == .text && $0.t >= tKeydown }),
+               !isBlank(last.text ?? ""), now >= max(last.t, tStop) + settle {
+                let target = max(last.t, tStop) + settle
+                return (now, target < deadline)
+            }
+            usleep(50_000)
         }
-        var end = max(lastAtOrBeforeStop, tStop) + settle
-        later = changes.filter { $0.t > tStop }
-        for event in later {
-            if event.t > end { break }
-            text = event.text ?? ""
-            end = max(event.t, tStop) + settle
-        }
-        return (text, end)
     }
 
     private func checkStrictState(forceDeviceCheck: Bool = false) throws {
@@ -639,15 +673,27 @@ final class Runner {
             throw RunAbort(status: 3, reason: "E1 Sink text field lost focus; stopping without a recovery tap",
                            kind: "focus_lost", focusLost: true, routeLost: false)
         }
-        let now = MachClock.now()
-        if forceDeviceCheck || lastDeviceCheck == 0 || now - lastDeviceCheck >= MachClock.seconds(1) {
-            guard let expectedInputDeviceID, let selectedPlaybackDeviceID,
-                  AudioDevices.defaultInputIs(expectedInputDeviceID),
-                  player?.boundDevice() == selectedPlaybackDeviceID else {
-                throw RunAbort(status: 3, reason: "expected input or engine output route changed",
+        let inputID: AudioDeviceID
+        let playbackID: AudioDeviceID
+        if forceDeviceCheck {
+            let configuration = try AudioDevices.requireConfiguration(
+                playbackName: options.playbackDeviceName,
+                expectedInputName: options.expectedInputDeviceName)
+            inputID = configuration.expectedInput.id
+            playbackID = configuration.playback.id
+            guard inputID == expectedInputDeviceID, playbackID == selectedPlaybackDeviceID else {
+                throw RunAbort(status: 3, reason: "configured audio device identity changed",
                                kind: "audio_route_lost", focusLost: false, routeLost: true)
             }
-            lastDeviceCheck = now
+        } else {
+            inputID = expectedInputDeviceID ?? 0
+            playbackID = selectedPlaybackDeviceID ?? 0
+        }
+        guard inputID != 0, playbackID != 0,
+              AudioDevices.defaultInputIs(inputID),
+              player?.boundDevice() == playbackID else {
+            throw RunAbort(status: 3, reason: "expected input or engine output route changed",
+                           kind: "audio_route_lost", focusLost: false, routeLost: true)
         }
     }
 
@@ -800,7 +846,7 @@ func interruptionRequested() -> Bool {
 }
 
 /// Request safe cleanup in the runner loop. The poster tracks only keys it posted.
-func installInterruptHandler(_ poster: HotkeyPoster, player: AudioPlayer?) {
+func installInterruptHandler(_ poster: HotkeyPoster, player: AudioPlayer?, strict: Bool) {
     for number in [SIGINT, SIGTERM] {
         signal(number, SIG_IGN)
         let source = DispatchSource.makeSignalSource(signal: number, queue: .global())
@@ -808,8 +854,10 @@ func installInterruptHandler(_ poster: HotkeyPoster, player: AudioPlayer?) {
             interruptionLock.lock()
             interrupted = true
             interruptionLock.unlock()
-            poster.releaseAll()
-            player?.stop()
+            if !strict {
+                poster.releaseAll()
+                player?.stop()
+            }
         }
         source.resume()
         signalSources.append(source)

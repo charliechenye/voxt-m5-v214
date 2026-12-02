@@ -24,14 +24,12 @@ From a native Terminal window in the checkout:
 cd "$HOME/code/voxt-m5-v214/code/e1" &&
 export W6="$HOME/code/typeless-run" &&
 python3 -B hardware/typeless.py prepare "$W6" &&
-caffeinate -dimsu python3 -B hardware/typeless.py smoke "$W6" --lang en &&
-caffeinate -dimsu python3 -B hardware/typeless.py pilot "$W6" &&
-python3 -B hardware/typeless.py llmcheck "$W6"
+caffeinate -dimsu python3 -B hardware/typeless.py smoke "$W6" --lang en
 ```
 
-The defaults are playback **BlackHole 2ch**, expected input **Benchmark Input**, shortcut **Fn Toggle**, one 40 ms tap to start and another to stop. To choose a different supported shortcut or device name, pass explicit `--key`, `--trigger`, `--playback-device`, or `--expected-input-device` options to `prepare`; the runner uses only those selections and never discovers or switches shortcuts automatically. The expected input must be BlackHole 2ch itself or an Aggregate Device containing only BlackHole 2ch.
+The defaults are playback **BlackHole 2ch**, expected input **Benchmark Input**, shortcut **Fn Toggle**, one 40 ms tap to start and another to stop. Playback is fixed to BlackHole 2ch. Use explicit `--key`, `--trigger`, or `--expected-input-device` options to `prepare` only when overriding those settings. The expected input must be BlackHole 2ch itself or an Aggregate Device containing only BlackHole 2ch. The runner does not discover or switch shortcuts automatically.
 
-For an audio-only route check after building, run `bash build.sh --typeless`, then `build/typeless/e1-driver list-devices` and `build/typeless/e1-driver audio-check`. `audio-check` plays a short tone to the selected playback device, validates the configured system input, and sends no Typeless shortcut. Pass the same `--playback-device` and `--expected-input-device` values if you overrode the defaults. With the default playback route, the tone is sent to BlackHole and will be silent on the physical speakers.
+For an audio-only route check after building, run `bash build.sh --typeless`, then `build/typeless/e1-driver list-devices` and `build/typeless/e1-driver audio-check`. `audio-check` plays a short tone to BlackHole 2ch, validates the configured system input, and sends no Typeless shortcut. The tone will be silent on the physical speakers.
 
 `prepare` downloads the fixed sample and selects 16 deterministic pilot clips from the same pinned dataset revision. It writes the plan and all new protocol files under `$W6/v2`; the public audio cache remains under `$W6/audio`. An existing workspace must be private and owned by you. Do not reuse it after changing the shortcut, either device, app, runner, sample, or protocol; choose a new `$W6` instead.
 
@@ -41,7 +39,14 @@ The command also accepts manual declaration flags: `--account-plan`, `--language
 
 `pilot` measures both languages. Each language session asks you to confirm that Typeless is idle, then uses three independent warm-ups followed by five scored clips, with a 15 second settle window. It stops on a failed warm-up, empty output, timeout, focus loss, routing change, or driver fault. It does not automatically retry. After an interrupted or failed session, reset Typeless manually before confirming again.
 
-Read the `llmcheck` output and compare every pilot transcript with its public reference. The command checks the complete bilingual pilot, required timing fields, focus and contamination flags, and replays 3, 5, and 10 second settle rules against the 15 second event sequence. It applies no arbitrary WER pass threshold. Language hints are prompts for manual review, not proof of transcript quality.
+After the smoke prints `TYPELESS_SMOKE_PASS`, run the bilingual pilot and check it:
+
+```bash
+caffeinate -dimsu python3 -B hardware/typeless.py pilot "$W6" &&
+python3 -B hardware/typeless.py llmcheck "$W6"
+```
+
+Read the `llmcheck` output and compare every pilot transcript with its public reference. The Driver runs the 3, 5, 10, and 15 second settle decisions through the same Swift helper; `llmcheck` validates the recorded calibration, complete bilingual sessions, timing fields, focus, and contamination. It applies no arbitrary WER pass threshold. Language hints are prompts for manual review, not proof of transcript quality.
 
 Only after `llmcheck` prints `PASS` and you have reviewed the text, start the full run:
 
@@ -56,6 +61,12 @@ caffeinate -dimsu python3 -B hardware/typeless.py run "$W6" --confirm-pilot --re
 ```
 
 Resume retains measured empty/timeout outcomes and runs only unattempted IDs plus invalid measurement IDs. It does not retry a product failure for a faster answer. A Ctrl-C or SIGTERM releases only keys the driver itself posted, stops playback, and cleans up its own Sink process. SIGKILL cannot guarantee that cleanup. If a toggle session is interrupted, manually stop any recording before continuing.
+
+If the runner reports an unsealed session, first confirm that the old Driver and Sink have stopped and manually reset Typeless. Then recover that recorded session:
+
+```bash
+caffeinate -dimsu python3 -B hardware/typeless.py run "$W6" --confirm-pilot --resume --recover-interrupted
+```
 
 After the run has one valid outcome for every fixed ID:
 

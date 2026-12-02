@@ -406,6 +406,33 @@ def score_run(manifest, results, keep_fillers=False):
         for lang, g in sorted(langs.items())
     }
 
+    total = Score()
+    last, first = [], []
+    for g in langs.values():
+        total += g["score"]
+        last += g["last"]
+        first += g["first"]
+    return {
+        "keep_fillers": keep_fillers,
+        "per_lang": per_lang,
+        "all": summary(
+            total,
+            sum(g["segments"] for g in langs.values()),
+            sum(g["early"] for g in langs.values()),
+            last,
+            first,
+        ),
+        "controls": {
+            **controls,
+            "false_output_rate": (
+                controls["with_text"] / controls["n"] if controls["n"] else None
+            ),
+        },
+        "statuses": statuses,
+        "contaminated": contaminated,
+        "missing": missing,
+    }
+
 
 def v2_attempt_class(row, protocol=None):
     """Shared v2 classification used by summaries, pilot validation, and packing.
@@ -463,7 +490,7 @@ def v2_attempt_class(row, protocol=None):
     else:
         previous_event_time = None
         for index, event in enumerate(events):
-            if (not isinstance(event, dict) or set(event) - {"event", "t", "seq", "text_length", "focus"}
+            if (not isinstance(event, dict)
                     or not isinstance(event.get("event"), str) or event.get("event") not in event_types
                     or event.get("seq") != index
                     or not isinstance(event.get("t"), int) or isinstance(event.get("t"), bool)):
@@ -473,17 +500,6 @@ def v2_attempt_class(row, protocol=None):
             if previous_event_time is not None and timestamp < previous_event_time:
                 reasons.append("invalid_event_order")
             previous_event_time = timestamp
-            if event["event"] == "text":
-                length = event.get("text_length")
-                if not isinstance(length, int) or isinstance(length, bool) or length < 0:
-                    reasons.append("invalid_event_text_length")
-                    continue
-            if event["event"] == "focus" and not isinstance(event.get("focus"), bool):
-                reasons.append("invalid_event_focus")
-                continue
-            if event.get("focus") is not None and not isinstance(event.get("focus"), bool):
-                reasons.append("invalid_event_focus")
-                continue
             valid_events.append(event)
     if not isinstance(row.get("settled"), bool):
         reasons.append("missing_settled_flag")
@@ -587,9 +603,9 @@ def _p50(values):
     return statistics.median(values) if values else None
 
 
-def v2_timing(row):
+def v2_timing(row, classification=None):
     """Per-attempt v2 timing fields; no normalization or legacy outcome changes."""
-    cls = v2_attempt_class(row)["class"]
+    cls = (classification or v2_attempt_class(row))["class"]
     if cls != "success" or row.get("t_last") is None or row.get("t_stop") is None:
         return {"signed_final_ms": None, "wait_final_ms": None,
                 "signed_first_ms": None, "wait_first_ms": None,
@@ -605,137 +621,119 @@ def v2_timing(row):
             "content_end_to_final_est_ms": content}
 
 
-def _sum_score(rows, manifest_by_id, *, keep_fillers=False, include_empty=False, include_timeout=False,
-               protocol=None):
-    total = Score()
-    scored = 0
-    for row in rows:
-        result = v2_attempt_class(row, protocol)["class"]
-        if (result == "success" or (include_empty and result == "empty")
-                or (include_timeout and result == "timeout")):
-            item = manifest_by_id[row["id"]]
-            total += compare(clean_reference(item.get("reference") or ""),
-                             row.get("final_text") or "", keep_fillers)
-            scored += 1
-    return total, scored
-
-
-def score_v2(manifest, attempts, *, protocol=None, expected_ids=None, keep_fillers=False):
-    """Summarize v2 attempts without changing the legacy v1 scorer.
-
-    A product outcome is never replaced by a later retry. Multiple valid
-    product outcomes for one fixed ID are a hard error.
-    """
+def score_v2(manifest, attempts, *, protocol=None, expected_ids=None, keep_fillers=False,
+             return_classifications=False):
+    """Summarize attempts without mutating input rows or changing the v1 scorer."""
     manifest_by_id = {item["id"]: item for item in manifest}
     if len(manifest_by_id) != len(manifest):
         raise ValueError("v2 manifest contains duplicate IDs")
     expected_ids = set(expected_ids if expected_ids is not None else manifest_by_id)
     if expected_ids != set(manifest_by_id):
         raise ValueError("v2 expected IDs do not match the supplied manifest")
-    unknown = [row.get("id") for row in attempts if row.get("id") not in expected_ids]
+    unknown = [row.get("id") for row in attempts if not isinstance(row, dict)
+               or row.get("id") not in expected_ids]
     if unknown:
         raise ValueError(f"v2 attempts contain unexpected IDs: {unknown[:3]}")
 
+    classifications = {id(row): v2_attempt_class(row, protocol) for row in attempts}
     by_id = {}
     for row in attempts:
         by_id.setdefault(row["id"], []).append(row)
     valid = {}
-    invalid_counts = {}
     for ident, rows in by_id.items():
-        products = []
-        for row in rows:
-            classification = v2_attempt_class(row, protocol)
-            row["v2_class"] = classification["class"]
-            row["v2_reasons"] = classification["reasons"]
-            if classification["class"] in ("success", "empty", "timeout"):
-                products.append(row)
-            elif classification["class"] == "invalid":
-                for reason in classification["reasons"]:
-                    invalid_counts[reason] = invalid_counts.get(reason, 0) + 1
+        products = [row for row in rows
+                    if classifications[id(row)]["class"] in ("success", "empty", "timeout")]
         if len(products) > 1:
             raise ValueError(f"duplicate valid product outcomes for ID {ident}")
         if products:
             valid[ident] = products[0]
 
     def group_summary(ids):
-        effective = [valid[i] for i in ids if i in valid]
-        successes = [r for r in effective if v2_attempt_class(r, protocol)["class"] == "success"]
-        empties = [r for r in effective if v2_attempt_class(r, protocol)["class"] == "empty"]
-        timeouts = [r for r in effective if v2_attempt_class(r, protocol)["class"] == "timeout"]
-        signed_last = [(int(r["t_last"]) - int(r["t_stop"])) / 1e6 for r in successes]
-        signed_first = [(int(r["t_first"]) - int(r["t_stop"])) / 1e6
-                        for r in successes if r.get("t_first") is not None]
-        wait_last = [max(0.0, v) for v in signed_last]
-        wait_first = [max(0.0, v) for v in signed_first]
-        content_latency = [(int(r["t_last"]) - int(r["t_content_end_est"])) / 1e6
-                           for r in successes if r.get("t_content_end_est") is not None]
-        successes_manifest = {i: manifest_by_id[i] for i in ids}
-        q, qn = _sum_score(successes, successes_manifest, keep_fillers=keep_fillers,
-                           protocol=protocol)
-        coverage_q, coverage_n = _sum_score(successes + empties, successes_manifest,
-                                            keep_fillers=keep_fillers, include_empty=True, protocol=protocol)
-        timeout_q, timeout_n = _sum_score(timeouts, successes_manifest, keep_fillers=keep_fillers,
-                                          include_timeout=True, protocol=protocol)
+        effective = [valid[ident] for ident in ids if ident in valid]
+        successes, empties, timeouts = [], [], []
+        quality, coverage, timeout_quality = Score(), Score(), Score()
+        quality_n = coverage_n = timeout_n = 0
+        for row in effective:
+            kind = classifications[id(row)]["class"]
+            item = manifest_by_id[row["id"]]
+            reference = clean_reference(item.get("reference") or "")
+            text = row.get("final_text") or ""
+            if kind == "success":
+                successes.append(row)
+                value = compare(reference, text, keep_fillers)
+                quality, coverage = quality + value, coverage + value
+                quality_n += 1
+                coverage_n += 1
+            elif kind == "empty":
+                empties.append(row)
+                coverage += compare(reference, "", keep_fillers)
+                coverage_n += 1
+            elif kind == "timeout":
+                timeouts.append(row)
+                timeout_quality += compare(reference, text, keep_fillers)
+                timeout_n += 1
+        signed_last = [(int(row["t_last"]) - int(row["t_stop"])) / 1e6 for row in successes]
+        signed_first = [(int(row["t_first"]) - int(row["t_stop"])) / 1e6
+                        for row in successes if row.get("t_first") is not None]
+        wait_last = [max(0.0, value) for value in signed_last]
+        wait_first = [max(0.0, value) for value in signed_first]
+        content_latency = [(int(row["t_last"]) - int(row["t_content_end_est"])) / 1e6
+                           for row in successes if row.get("t_content_end_est") is not None]
         reasons = {}
         for ident in ids:
             for row in by_id.get(ident, []):
-                classification = v2_attempt_class(row, protocol)
-                for reason in classification["reasons"]:
+                for reason in classifications[id(row)]["reasons"]:
                     reasons[reason] = reasons.get(reason, 0) + 1
-        early = sum(int(r.get("early_output", int(r.get("t_last", 0)) < int(r.get("t_stop", 0))))
-                    for r in successes)
+        early = sum(row.get("t_last") is not None and row.get("t_stop") is not None
+                    and row["t_last"] < row["t_stop"] for row in successes)
+        pre_content_end = sum(row.get("t_last") is not None and row.get("t_content_end_est") is not None
+                              and row["t_last"] < row["t_content_end_est"] for row in successes)
         return {
             "expected_count": len(ids), "valid_measured": len(effective),
             "success_count": len(successes), "empty_count": len(empties), "timeout_count": len(timeouts),
             "product_failure_count": len(empties) + len(timeouts),
-            "invalid_measurements": sum(1 for i in ids for r in by_id.get(i, [])
-                                         if v2_attempt_class(r, protocol)["class"] == "invalid"),
-            # Missing means there was no attempt. IDs with only invalid attempts
-            # are unresolved too, but must not be conflated with missing data.
-            "missing_count": sum(1 for i in ids if not by_id.get(i)),
+            "invalid_measurements": sum(classifications[id(row)]["class"] == "invalid"
+                                         for ident in ids for row in by_id.get(ident, [])),
+            "missing_count": sum(not by_id.get(ident) for ident in ids),
             "unresolved_count": len(ids - set(valid)), "invalid_reasons": reasons,
             "success_rate_measured": len(successes) / len(effective) if effective else None,
             "product_failure_rate_measured": ((len(empties) + len(timeouts)) / len(effective)
                                               if effective else None),
             "success_rate_expected": len(successes) / len(ids) if ids else None,
-            "first_latency_ms": {"p50": _p50(wait_first),
-                                 "p95": _nearest_rank(wait_first, .95),
+            "first_latency_ms": {"p50": _p50(wait_first), "p95": _nearest_rank(wait_first, .95),
                                  "signed_p50": _p50(signed_first)},
-            "final_latency_ms": {"p50": _p50(wait_last),
-                                 "p95": _nearest_rank(wait_last, .95),
+            "final_latency_ms": {"p50": _p50(wait_last), "p95": _nearest_rank(wait_last, .95),
                                  "signed_p50": _p50(signed_last)},
             "content_end_to_final_est_ms_p50": _p50(content_latency),
-            "early_count": early,
-            "delivered_quality": {"sample_count": qn, "edits": q.edits, "reference_tokens": q.n,
-                                  "wer_or_cer": q.rate() if q.n else None},
+            "early_count": early, "pre_content_end_count": pre_content_end,
+            "delivered_quality": {"sample_count": quality_n, "edits": quality.edits,
+                                  "reference_tokens": quality.n,
+                                  "wer_or_cer": quality.rate() if quality.n else None},
             "coverage_aware_quality_empty_as_blank": {
-                "sample_count": coverage_n, "edits": coverage_q.edits,
-                "reference_tokens": coverage_q.n,
-                "wer_or_cer": coverage_q.rate() if coverage_q.n else None,
-                "timeout_partial_scored": False,
-            },
-            "timeout_partial_quality_only": {"sample_count": timeout_n, "edits": timeout_q.edits,
-                                              "reference_tokens": timeout_q.n,
-                                              "wer_or_cer": timeout_q.rate() if timeout_q.n else None},
-            "successful_attempt_timing": [{"id": r["id"], **v2_timing(r)} for r in successes],
-            "retest_count": sum(1 for i in ids if len(by_id.get(i, [])) > 1),
+                "sample_count": coverage_n, "edits": coverage.edits, "reference_tokens": coverage.n,
+                "wer_or_cer": coverage.rate() if coverage.n else None, "timeout_partial_scored": False},
+            "timeout_partial_quality_only": {"sample_count": timeout_n, "edits": timeout_quality.edits,
+                                              "reference_tokens": timeout_quality.n,
+                                              "wer_or_cer": timeout_quality.rate() if timeout_quality.n else None},
+            "successful_attempt_timing": [
+                {"id": row["id"], **v2_timing(row, classifications[id(row)])} for row in successes],
+            "retest_count": sum(len(by_id.get(ident, [])) > 1 for ident in ids),
         }
 
-    langs = {}
-    for lang in sorted({manifest_by_id[i].get("lang") for i in expected_ids}):
-        lang_ids = {i for i in expected_ids if manifest_by_id[i].get("lang") == lang}
-        langs[lang] = group_summary(lang_ids)
+    languages = sorted({manifest_by_id[ident].get("lang") for ident in expected_ids})
+    per_lang = {lang: group_summary({ident for ident in expected_ids
+                                    if manifest_by_id[ident].get("lang") == lang}) for lang in languages}
     overall = group_summary(expected_ids)
-    overall["invalid_reasons"] = invalid_counts
     overall["complete_run_success_rate_150"] = (overall["success_count"] / 150
-                                                  if expected_ids == set(manifest_by_id) and len(expected_ids) == 150
-                                                  else None)
-    overall["quality_name_by_language"] = {lang: ("CER" if lang == "zh" else "WER") for lang in langs}
-    missing_ids = sorted(i for i in expected_ids if not by_id.get(i))
-    unresolved_ids = sorted(expected_ids - set(valid))
-    return {"protocol": protocol, "per_lang": langs, "all": overall,
-            "expected_ids": sorted(expected_ids), "missing_ids": missing_ids,
-            "unresolved_ids": unresolved_ids}
+        if len(expected_ids) == 150 and expected_ids == set(manifest_by_id) else None)
+    overall["quality_name_by_language"] = {lang: ("CER" if lang == "zh" else "WER") for lang in per_lang}
+    report = {"protocol": protocol, "per_lang": per_lang, "all": overall,
+              "expected_ids": sorted(expected_ids),
+              "missing_ids": sorted(ident for ident in expected_ids if not by_id.get(ident)),
+              "unresolved_ids": sorted(expected_ids - set(valid))}
+    if return_classifications:
+        return report, [(row, classifications[id(row)]) for row in attempts]
+    return report
 
 
 def paired_v2(left_manifest, left_rows, right_manifest, right_rows, left_protocol=None, right_protocol=None):
@@ -750,15 +748,17 @@ def paired_v2(left_manifest, left_rows, right_manifest, right_rows, left_protoco
         item_by_id = {r["id"]: r for r in manifest}
         out = {}
         for row in rows:
-            if row.get("id") in item_by_id and v2_attempt_class(row, protocol)["class"] == "success":
+            classification = v2_attempt_class(row, protocol)
+            if row.get("id") in item_by_id and classification["class"] == "success":
                 source = item_by_id[row["id"]].get("source_record_id")
                 if source in out:
                     raise ValueError(f"duplicate valid paired outcome for source_record_id {source}")
-                out[source] = row
+                out[source] = (row, classification)
         return out
     a, b = successes(left_manifest, left_rows, left_protocol), successes(right_manifest, right_rows, right_protocol)
     common = sorted(a.keys() & b.keys())
-    diffs = ([(v2_timing(b[k])["wait_final_ms"] - v2_timing(a[k])["wait_final_ms"]) for k in common]
+    diffs = ([(v2_timing(b[k][0], b[k][1])["wait_final_ms"]
+               - v2_timing(a[k][0], a[k][1])["wait_final_ms"]) for k in common]
              if comparable else [])
     return {"comparable": comparable, "protocol_mismatches": mismatches,
             "common_success_ids": common, "paired_n": len(common),
@@ -766,32 +766,6 @@ def paired_v2(left_manifest, left_rows, right_manifest, right_rows, left_protoco
             "left_success_rate": len(a) / len(left_manifest) if left_manifest else None,
             "right_success_rate": len(b) / len(right_manifest) if right_manifest else None,
             "right_minus_left_final_wait_ms_p50": _p50(diffs) if comparable else None}
-    total = Score()
-    last, first = [], []
-    for g in langs.values():
-        total += g["score"]
-        last += g["last"]
-        first += g["first"]
-    return {
-        "keep_fillers": keep_fillers,
-        "per_lang": per_lang,
-        "all": summary(
-            total,
-            sum(g["segments"] for g in langs.values()),
-            sum(g["early"] for g in langs.values()),
-            last,
-            first,
-        ),
-        "controls": {
-            **controls,
-            "false_output_rate": (
-                controls["with_text"] / controls["n"] if controls["n"] else None
-            ),
-        },
-        "statuses": statuses,
-        "contaminated": contaminated,
-        "missing": missing,
-    }
 
 
 def format_report(report):

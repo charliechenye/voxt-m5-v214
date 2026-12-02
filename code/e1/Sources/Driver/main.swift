@@ -2,6 +2,18 @@ import CoreGraphics
 import AVFoundation
 import Foundation
 
+#if TYPELESS_ONLY
+let usage = """
+usage:
+  e1-driver run --strict --manifest M.jsonl --out results.jsonl --sink-socket PATH --sink-log PATH --key KEY
+                [--trigger hold|toggle] [--presses 1] [--press-ms 40]
+                [--playback-device "BlackHole 2ch"] [--expected-input-device "Benchmark Input"]
+                [--deadline-base-s 60] [--settle-s 3]
+  e1-driver list-devices
+  e1-driver preflight [--playback-device "BlackHole 2ch"] [--expected-input-device NAME]
+  e1-driver audio-check [--expected-input-device NAME]
+"""
+#else
 let usage = """
 usage:
   e1-driver run --manifest M.jsonl --out results.jsonl --sink-socket PATH --sink-log PATH --key KEY
@@ -15,6 +27,7 @@ usage:
   e1-driver preflight [--playback-device NAME] [--expected-input-device NAME]
   e1-driver audio-check [--playback-device NAME] [--expected-input-device NAME]
 """
+#endif
 
 func fail(_ message: String, status: Int32 = 64) -> Never {
     FileHandle.standardError.write(Data("e1-driver: \(message)\n".utf8))
@@ -22,14 +35,21 @@ func fail(_ message: String, status: Int32 = 64) -> Never {
 }
 
 func runCommand(_ arguments: [String]) throws -> Int32 {
+    var runOptions = ["--manifest", "--out", "--sink-socket", "--sink-log", "--key", "--modifiers",
+                      "--trigger", "--presses", "--press-ms", "--press-gap-ms", "--device",
+                      "--playback-device", "--expected-input-device", "--deadline-base-s", "--settle-s",
+                      "--write-audio-dir", "--sink-pid", "--session-id", "--run-id", "--attempt",
+                      "--warmup-count", "--workspace-root"]
+#if !TYPELESS_ONLY
+    runOptions += ["--mem-app", "--mem-out", "--mem-hz"]
+#endif
     let args = try Args(arguments,
-                        options: ["--manifest", "--out", "--sink-socket", "--sink-log", "--key", "--modifiers",
-                                  "--trigger", "--presses", "--press-ms", "--press-gap-ms", "--device",
-                                  "--playback-device", "--expected-input-device",
-                                  "--deadline-base-s", "--settle-s", "--mem-app", "--mem-out", "--mem-hz", "--write-audio-dir",
-                                  "--sink-pid", "--session-id", "--run-id", "--attempt", "--warmup-count", "--workspace-root"],
+                        options: Set(runOptions),
                         flags: ["--dry-run", "--strict"])
     let strict = args.flag("--strict")
+#if TYPELESS_ONLY
+    guard strict else { throw E1Error("this build accepts only strict Typeless runs") }
+#endif
     let trigger: Trigger
     switch args.string("--trigger") ?? (strict ? "toggle" : "hold") {
     case "hold":
@@ -51,9 +71,11 @@ func runCommand(_ arguments: [String]) throws -> Int32 {
     if args.string("--write-audio-dir") != nil && !dryRun {
         throw E1Error("--write-audio-dir replaces playback and is only allowed with --dry-run")
     }
+#if !TYPELESS_ONLY
     if (args.string("--mem-app") == nil) != (args.string("--mem-out") == nil) {
         throw E1Error("--mem-app and --mem-out go together")
     }
+#endif
     if strict {
         guard !dryRun, args.string("--write-audio-dir") == nil, args.string("--mem-app") == nil,
               args.string("--mem-out") == nil, args.string("--modifiers") == nil else {
@@ -150,6 +172,7 @@ func audioCheckCommand(_ arguments: [String]) throws -> Int32 {
     return 0
 }
 
+#if !TYPELESS_ONLY
 func memCommand(_ arguments: [String]) throws -> Int32 {
     let args = try Args(arguments, options: ["--app", "--out", "--hz", "--seconds"], flags: [])
     let sampler = try MemorySampler(appName: try args.required("--app"), hz: try args.double("--hz", default: 10),
@@ -174,6 +197,7 @@ func memCommand(_ arguments: [String]) throws -> Int32 {
     sampler.stop()
     return 0
 }
+#endif
 
 func listDevicesCommand() throws -> Int32 {
     let defaultOutput = AudioDevices.defaultDevice(input: false)
@@ -199,7 +223,9 @@ do {
     case "run": exit(try runCommand(rest))
     case "preflight": exit(try preflightCommand(rest))
     case "audio-check": exit(try audioCheckCommand(rest))
+#if !TYPELESS_ONLY
     case "mem": exit(try memCommand(rest))
+#endif
     case "list-devices": exit(try listDevicesCommand())
     default: fail(usage)
     }
