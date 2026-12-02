@@ -31,7 +31,8 @@ struct RunOptions {
     var outPath: String
     var sinkSocket: String
     var sinkLog: String
-    var deviceName: String
+    var playbackDeviceName: String
+    var expectedInputDeviceName: String
     var hotkey: Hotkey
     var trigger: Trigger
     var deadlineBaseSeconds: Double
@@ -208,7 +209,8 @@ final class Runner {
     private var strictOut: StrictResultWriter?
     private var previousID: String?
     private var dictationOpen = false
-    private var selectedDeviceID: AudioDeviceID?
+    private var selectedPlaybackDeviceID: AudioDeviceID?
+    private var expectedInputDeviceID: AudioDeviceID?
     private var lastDeviceCheck: UInt64 = 0
     private var lastAbortStatus: Int32 = 0
 
@@ -274,13 +276,22 @@ final class Runner {
 
         var device: AudioDevice?
         if options.writeAudioDir == nil {
-            let found = options.strict ? try AudioDevices.requireBlackHole() : try AudioDevices.output(named: options.deviceName)
+            let found: AudioDevice
+            if options.strict {
+                let configured = try AudioDevices.requireConfiguration(
+                    playbackName: options.playbackDeviceName,
+                    expectedInputName: options.expectedInputDeviceName)
+                found = configured.playback
+                expectedInputDeviceID = configured.expectedInput.id
+            } else {
+                found = try AudioDevices.output(named: options.playbackDeviceName)
+            }
             if options.dryRun && !found.name.hasPrefix("BlackHole") {
                 throw E1Error("--dry-run plays only to a BlackHole device; use --write-audio-dir to write the audio to files")
             }
             player = try AudioPlayer(device: found)
             device = found
-            selectedDeviceID = found.id
+            selectedPlaybackDeviceID = found.id
         }
         if !options.dryRun {
             guard CGPreflightPostEventAccess() else {
@@ -630,9 +641,10 @@ final class Runner {
         }
         let now = MachClock.now()
         if forceDeviceCheck || lastDeviceCheck == 0 || now - lastDeviceCheck >= MachClock.seconds(1) {
-            guard let selectedDeviceID, AudioDevices.defaultInputIs(selectedDeviceID),
-                  player?.boundDevice() == selectedDeviceID else {
-                throw RunAbort(status: 3, reason: "BlackHole input or engine output route changed",
+            guard let expectedInputDeviceID, let selectedPlaybackDeviceID,
+                  AudioDevices.defaultInputIs(expectedInputDeviceID),
+                  player?.boundDevice() == selectedPlaybackDeviceID else {
+                throw RunAbort(status: 3, reason: "expected input or engine output route changed",
                                kind: "audio_route_lost", focusLost: false, routeLost: true)
             }
             lastDeviceCheck = now

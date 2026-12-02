@@ -659,8 +659,8 @@ def llmcheck(root, part):
             version = read_rows(cell / "cells.jsonl")[-1].get("version")
             print(f"{system} (other, version {version}): {len(rows) - len(silent)} of {len(rows)} dictations written")
             if silent or not rows:
-                print("    the app wrote no text for some dictations: does it answer the key (Wispr Flow or Typeless signed in, "
-                      "Dictation on with Press Control Key Twice)?")
+                print("    the app wrote no text for some dictations: check that it is signed in, dictation is enabled, "
+                      "and its manually configured shortcut matches this cell.")
                 ok = False
             for problem in other_problems(system, block, rows):
                 print(f"    {problem}")

@@ -485,10 +485,10 @@ class OfflineEndToEndFixtureTests(unittest.TestCase):
         return 0, rows
 
     def prepare_fixture(self):
-        return typeless.prepare(self.root, "fn", "hold", {"account_plan": "pro", "languages_enabled": "en_zh",
+        return typeless.prepare(self.root, None, None, {"account_plan": "pro", "languages_enabled": "en_zh",
                                  "default_input": "system_default", "personal_dictionary": "off",
                                  "writing_style": "off", "network_type": "wifi", "vpn": "off", "region": "overseas"},
-                                fixture_fetch=self.fixture_fetch, fixture_preflight=lambda: None,
+                                fixture_fetch=self.fixture_fetch, fixture_preflight=lambda config: None,
                                 fixture_build=lambda: self.build_hashes, fixture_app=self.app,
                                 fixture_hardware=self.hardware)
 
@@ -499,13 +499,42 @@ class OfflineEndToEndFixtureTests(unittest.TestCase):
     def test_prepare_preflight_failure_happens_before_fixture_download(self):
         calls = []
         with self.assertRaisesRegex(RuntimeError, "missing BlackHole"):
-            typeless.prepare(self.root, "fn", "hold", {},
+            typeless.prepare(self.root, None, None, {},
                              fixture_fetch=lambda *args: calls.append(args),
-                             fixture_preflight=lambda: (_ for _ in ()).throw(RuntimeError("missing BlackHole")),
+                             fixture_preflight=lambda config: (_ for _ in ()).throw(RuntimeError("missing BlackHole")),
                              fixture_build=lambda: self.build_hashes, fixture_app=self.app,
                              fixture_hardware=self.hardware)
         self.assertEqual(calls, [])
         self.assertFalse((self.root / "audio/data/benchmark.jsonl").exists())
+
+    def test_default_fn_toggle_and_independent_device_overrides(self):
+        default = typeless.validate_user_config(None, None, None)
+        self.assertEqual(default, {
+            "playback_device": "BlackHole 2ch", "expected_input_device": "Benchmark Input",
+            "key": "fn", "trigger": "toggle", "presses": 1, "press_ms": 40,
+            "press_gap_ms": 80,
+        })
+        custom = typeless.validate_user_config("right_option", "hold", None,
+                                               "Virtual Playback", "Custom Loopback Aggregate")
+        self.assertEqual(custom["playback_device"], "Virtual Playback")
+        self.assertEqual(custom["expected_input_device"], "Custom Loopback Aggregate")
+        self.assertEqual((custom["key"], custom["trigger"], custom["presses"]),
+                         ("right_option", "hold", None))
+        self.assertEqual(typeless.audio_preflight_record(default), {
+            "playback_device": "BlackHole 2ch", "playback_output_channels": True,
+            "expected_input_device": "Benchmark Input", "expected_input_channels": True,
+            "expected_input_is_default": True, "aggregate_subdevices": ["BlackHole 2ch"],
+            "physical_microphone_excluded": True,
+        })
+
+    def test_preflight_forwards_distinct_playback_and_input_names(self):
+        config = typeless.validate_user_config(None, None, None)
+        completed = type("Completed", (), {"returncode": 0, "stderr": "", "stdout": ""})()
+        with patch.object(typeless.subprocess, "run", return_value=completed) as run:
+            typeless.preflight(Path("/fixture/e1-driver"), config)
+        self.assertEqual(run.call_args.args[0], ["/fixture/e1-driver", "preflight",
+                                                 "--playback-device", "BlackHole 2ch",
+                                                 "--expected-input-device", "Benchmark Input"])
 
     def test_plan_refuses_changed_app_shortcut_protocol_and_manifest(self):
         self.prepare_fixture()
@@ -514,8 +543,16 @@ class OfflineEndToEndFixtureTests(unittest.TestCase):
         with self.assertRaisesRegex(typeless.TypelessError, "Typeless version/build/executable changed"):
             typeless.validate_plan(self.root, fixture_build=self.build_hashes,
                                    fixture_app=changed_app, fixture_hardware=self.hardware)
-        with self.assertRaisesRegex(typeless.TypelessError, "key or trigger differs"):
+        with self.assertRaisesRegex(typeless.TypelessError, "shortcut or audio device configuration differs"):
             typeless.prepare(self.root, "right_option", "hold", {}, fixture_build=lambda: self.build_hashes,
+                             fixture_app=self.app, fixture_hardware=self.hardware)
+        with self.assertRaisesRegex(typeless.TypelessError, "shortcut or audio device configuration differs"):
+            typeless.prepare(self.root, None, None, {}, playback_device="Other Output",
+                             fixture_build=lambda: self.build_hashes,
+                             fixture_app=self.app, fixture_hardware=self.hardware)
+        with self.assertRaisesRegex(typeless.TypelessError, "shortcut or audio device configuration differs"):
+            typeless.prepare(self.root, None, None, {}, expected_input_device="Other Input",
+                             fixture_build=lambda: self.build_hashes,
                              fixture_app=self.app, fixture_hardware=self.hardware)
         samples_path = self.root / "v2/samples.jsonl"
         original_manifest = samples_path.read_bytes()
@@ -608,6 +645,10 @@ class OfflineEndToEndFixtureTests(unittest.TestCase):
     def test_fixture_prepare_pilot_gate_run_and_safe_pack(self):
         plan = self.prepare_fixture()
         self.assertEqual(plan["dataset"]["languages"], {"en": 67, "zh": 83})
+        self.assertEqual(plan["config"]["key"], "fn")
+        self.assertEqual(plan["config"]["trigger"], "toggle")
+        self.assertEqual(plan["config"]["playback_device"], "BlackHole 2ch")
+        self.assertEqual(plan["config"]["expected_input_device"], "Benchmark Input")
         self.assertEqual(len(typeless.read_jsonl(self.root / "v2/pilot-samples.jsonl")), 16)
         fixture = self.validate_fixture()
         self.assertEqual(typeless.smoke(self.root, "en", **fixture, fixture_session=self.fixture_session), 0)

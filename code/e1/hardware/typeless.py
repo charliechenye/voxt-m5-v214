@@ -45,10 +45,14 @@ SAMPLE = REPO / "data/e1/aasr-test.jsonl"
 APP = Path("/Applications/Typeless.app")
 BUILD = E1 / "build/typeless"
 PROTOCOL_VERSION = "typeless-v2"
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 OFFICIAL_COUNT = {"en": 67, "zh": 83}
 ALLOWED_KEYS = {"fn", "right_option", "right_command", "right_control"}
 ALLOWED_TRIGGERS = {"hold", "toggle"}
+DEFAULT_PLAYBACK_DEVICE = "BlackHole 2ch"
+DEFAULT_EXPECTED_INPUT_DEVICE = "Benchmark Input"
+DEFAULT_KEY = "fn"
+DEFAULT_TRIGGER = "toggle"
 STATIC_PROTOCOL = {
     "protocol_version": PROTOCOL_VERSION,
     "stop_definition": "hold key-up; toggle final key-up",
@@ -306,30 +310,62 @@ def build_typeless() -> tuple[Path, Path]:
     return driver, sink
 
 
-def preflight(driver: Path) -> None:
-    result = subprocess.run([str(driver), "preflight", "--device", "BlackHole 2ch"],
+def preflight(driver: Path, config: dict) -> None:
+    result = subprocess.run([str(driver), "preflight",
+                             "--playback-device", config["playback_device"],
+                             "--expected-input-device", config["expected_input_device"]],
                             text=True, capture_output=True, check=False)
     if result.returncode:
         message = (result.stderr or result.stdout or "preflight failed").strip()
         raise TypelessError(message)
 
 
-def validate_user_config(key: str | None, trigger: str | None, old: dict | None) -> dict:
-    if old is None and (key is None or trigger is None):
-        raise TypelessError("first prepare requires both --key and --trigger after manual Typeless shortcut confirmation")
-    selected_key = key if key is not None else old["key"]
-    selected_trigger = trigger if trigger is not None else old["trigger"]
+def validate_user_config(key: str | None, trigger: str | None, old: dict | None,
+                         playback_device: str | None = None,
+                         expected_input_device: str | None = None) -> dict:
+    old_config = old.get("config") if old is not None else {}
+    if not isinstance(old_config, dict):
+        raise TypelessError("existing plan shortcut/device configuration is malformed; use a new work directory")
+    selected_key = key if key is not None else old_config.get("key", DEFAULT_KEY)
+    selected_trigger = trigger if trigger is not None else old_config.get("trigger", DEFAULT_TRIGGER)
+    selected_playback = (playback_device if playback_device is not None
+                         else old_config.get("playback_device", DEFAULT_PLAYBACK_DEVICE))
+    selected_input = (expected_input_device if expected_input_device is not None
+                      else old_config.get("expected_input_device", DEFAULT_EXPECTED_INPUT_DEVICE))
     if selected_key not in ALLOWED_KEYS:
         raise TypelessError(f"--key must be one of {', '.join(sorted(ALLOWED_KEYS))}")
     if selected_trigger not in ALLOWED_TRIGGERS:
         raise TypelessError("--trigger must be hold or toggle")
-    config = {"key": selected_key, "trigger": selected_trigger,
+    for flag, value in (("--playback-device", selected_playback),
+                        ("--expected-input-device", selected_input)):
+        if (not isinstance(value, str) or not value or len(value) > 128 or value.strip() != value
+                or any(ord(char) < 32 for char in value)):
+            raise TypelessError(f"{flag} must be a non-empty device name of at most 128 printable characters")
+    config = {"playback_device": selected_playback, "expected_input_device": selected_input,
+              "key": selected_key, "trigger": selected_trigger,
               "presses": 1 if selected_trigger == "toggle" else None,
               "press_ms": 40 if selected_trigger == "toggle" else None,
               "press_gap_ms": 80 if selected_trigger == "toggle" else None}
-    if old is not None and config != {k: old["config"].get(k) for k in config}:
-        raise TypelessError("key or trigger differs from plan.json; use a new work directory")
+    if old is not None and config != {k: old_config.get(k) for k in config}:
+        raise TypelessError("shortcut or audio device configuration differs from plan.json; use a new work directory")
     return config
+
+
+def audio_preflight_record(config: dict) -> dict:
+    return {"playback_device": config["playback_device"], "playback_output_channels": True,
+            "expected_input_device": config["expected_input_device"], "expected_input_channels": True,
+            "expected_input_is_default": True,
+            "aggregate_subdevices": None if config["expected_input_device"] == "BlackHole 2ch"
+            else ["BlackHole 2ch"], "physical_microphone_excluded": True}
+
+
+def _check_audio_preflight(config: dict, driver: Path | None, fixture_preflight) -> None:
+    if fixture_preflight is not None:
+        fixture_preflight(config)
+    else:
+        if driver is None:
+            raise TypelessError("fixture prepare needs a fixture preflight callback")
+        preflight(driver, config)
 
 
 def declared_settings(args) -> dict:
@@ -424,12 +460,13 @@ def calculate_plan_fingerprint(plan: dict) -> str:
 
 def _prepare(workdir: Path, key: str | None, trigger: str | None, declarations: dict,
             *, fixture_fetch=None, fixture_preflight=None, fixture_build=None,
-            fixture_app=None, fixture_hardware=None) -> dict:
+            fixture_app=None, fixture_hardware=None, playback_device=None,
+            expected_input_device=None) -> dict:
     root = private_directory(workdir, create=True)
     v2 = ensure_dir(root, "v2")
     existing_path = safe_file(root, "v2/plan.json")
     existing = json.loads(existing_path.read_text()) if existing_path.exists() else None
-    config = validate_user_config(key, trigger, existing)
+    config = validate_user_config(key, trigger, existing, playback_device, expected_input_device)
     if existing is not None:
         for name, value in declarations.items():
             if value != "unknown" and value != existing["declarations"].get(name):
@@ -437,11 +474,8 @@ def _prepare(workdir: Path, key: str | None, trigger: str | None, declarations: 
         plan, driver, _sink = validate_plan(root, fixture_build=fixture_build,
                                             fixture_app=fixture_app, fixture_hardware=fixture_hardware)
         if plan["config"] != config:
-            raise TypelessError("key/trigger configuration changed; use a new work directory")
-        if fixture_preflight:
-            fixture_preflight()
-        else:
-            preflight(driver)
+            raise TypelessError("shortcut or audio device configuration changed; use a new work directory")
+        _check_audio_preflight(config, driver, fixture_preflight)
         _print_pilot_coverage(read_jsonl(root / "v2/pilot-samples.jsonl"))
         print(f"plan OK: {plan['dataset']['languages']['en']} en / {plan['dataset']['languages']['zh']} zh")
         print(f"workspace: {root / 'v2'}")
@@ -455,10 +489,7 @@ def _prepare(workdir: Path, key: str | None, trigger: str | None, declarations: 
     else:
         driver, sink = build_typeless()
         driver_hash, sink_hash = sha256(driver), sha256(sink)
-    if fixture_preflight:
-        fixture_preflight()
-    elif not fixture_build:
-        preflight(driver)
+    _check_audio_preflight(config, driver if not fixture_build else None, fixture_preflight)
     audio_dir = ensure_dir(root, "audio")
     data_dir = ensure_dir(root, "audio/data")
     sample_file = SAMPLE
@@ -508,8 +539,7 @@ def _prepare(workdir: Path, key: str | None, trigger: str | None, declarations: 
         "audio_hashes": audio_hashes,
         "pilot_sha256": pilot_sha, "typeless": app,
         "hardware": fixture_hardware if fixture_hardware is not None else hardware_fingerprint(),
-        "audio_preflight": {"device": "BlackHole 2ch", "input_channels": True,
-                            "output_channels": True, "default_input": True},
+        "audio_preflight": audio_preflight_record(config),
         "config": config, "declarations": declarations,
     }
     plan["fingerprint"] = calculate_plan_fingerprint(plan)
@@ -523,7 +553,8 @@ def _prepare(workdir: Path, key: str | None, trigger: str | None, declarations: 
 
 def prepare(workdir: Path, key: str | None, trigger: str | None, declarations: dict,
             *, fixture_fetch=None, fixture_preflight=None, fixture_build=None,
-            fixture_app=None, fixture_hardware=None) -> dict:
+            fixture_app=None, fixture_hardware=None, playback_device=None,
+            expected_input_device=None) -> dict:
     root = private_directory(workdir, create=True)
     ensure_dir(root, "v2")
     lock = workspace_lock(root)
@@ -531,7 +562,8 @@ def prepare(workdir: Path, key: str | None, trigger: str | None, declarations: d
         return _prepare(root, key, trigger, declarations,
                         fixture_fetch=fixture_fetch, fixture_preflight=fixture_preflight,
                         fixture_build=fixture_build, fixture_app=fixture_app,
-                        fixture_hardware=fixture_hardware)
+                        fixture_hardware=fixture_hardware, playback_device=playback_device,
+                        expected_input_device=expected_input_device)
     finally:
         fcntl.flock(lock, fcntl.LOCK_UN)
         os.close(lock)
@@ -553,7 +585,9 @@ def validate_plan(root: Path, *, fixture_build=None, fixture_app=None, fixture_h
             or not isinstance(config.get("trigger"), str)):
         raise TypelessError("plan shortcut configuration is malformed")
     try:
-        expected_config = validate_user_config(config.get("key"), config.get("trigger"), None)
+        expected_config = validate_user_config(config.get("key"), config.get("trigger"), None,
+                                               config.get("playback_device"),
+                                               config.get("expected_input_device"))
     except TypelessError as e:
         raise TypelessError("plan shortcut configuration is malformed") from e
     if config != expected_config:
@@ -563,10 +597,9 @@ def validate_plan(root: Path, *, fixture_build=None, fixture_app=None, fixture_h
             not isinstance(value, str) or value not in DECLARATION_VALUES[key]
             for key, value in declarations.items())):
         raise TypelessError("plan declarations are outside the allowed manual value lists")
-    expected_audio = {"device": "BlackHole 2ch", "input_channels": True,
-                      "output_channels": True, "default_input": True}
+    expected_audio = audio_preflight_record(config) if isinstance(config, dict) else None
     if plan.get("audio_preflight") != expected_audio:
-        raise TypelessError("plan BlackHole preflight record is malformed")
+        raise TypelessError("plan audio device preflight record is malformed")
     if plan.get("fingerprint") != calculate_plan_fingerprint(plan):
         raise TypelessError("plan fingerprint is invalid")
     if plan["sample_sha256"] != sha256(SAMPLE):
@@ -852,6 +885,8 @@ def run_session(root: Path, plan: dict, driver: Path, sink_exe: Path, *, categor
                        "--out", str(root / result_rel), "--sink-socket", str(sock_path),
                        "--sink-log", str(root / sink_log_rel), "--sink-pid", str(sink_proc.pid),
                        "--key", plan["config"]["key"], "--trigger", plan["config"]["trigger"],
+                       "--playback-device", plan["config"]["playback_device"],
+                       "--expected-input-device", plan["config"]["expected_input_device"],
                        "--presses", str(plan["config"]["presses"] or 1),
                        "--press-ms", str(plan["config"]["press_ms"] or 40),
                        "--press-gap-ms", str(plan["config"]["press_gap_ms"] or 80),
@@ -1563,6 +1598,8 @@ def _parse_args(argv=None):
     parser.add_argument("workdir", type=Path)
     parser.add_argument("--key", choices=sorted(ALLOWED_KEYS))
     parser.add_argument("--trigger", choices=sorted(ALLOWED_TRIGGERS))
+    parser.add_argument("--playback-device")
+    parser.add_argument("--expected-input-device")
     parser.add_argument("--lang", choices=("en", "zh"))
     parser.add_argument("--confirm-pilot", action="store_true")
     parser.add_argument("--resume", action="store_true")
@@ -1582,7 +1619,9 @@ def main(argv=None) -> int:
     os.umask(0o077)
     try:
         if args.action == "prepare":
-            prepare(args.workdir, args.key, args.trigger, declared_settings(args))
+            prepare(args.workdir, args.key, args.trigger, declared_settings(args),
+                    playback_device=args.playback_device,
+                    expected_input_device=args.expected_input_device)
             return 0
         if args.action == "smoke":
             if not args.lang:

@@ -10,6 +10,12 @@ struct AudioDevice {
     let nominalSampleRate: Double
 }
 
+struct AudioConfiguration {
+    let playback: AudioDevice
+    let expectedInput: AudioDevice
+    let inputAggregateSubdeviceUIDs: [String]?
+}
+
 /// Read-only queries of the Core Audio device list. Nothing here changes a device
 /// or the system's default devices.
 enum AudioDevices {
@@ -52,24 +58,68 @@ enum AudioDevices {
         return device
     }
 
-    /// The one named BlackHole device with both input and output channels.
-    static func requireBlackHole() throws -> AudioDevice {
-        let matches = try all().filter { $0.name == "BlackHole 2ch" }
-        guard matches.count == 1, let device = matches.first else {
-            throw E1Error("BlackHole 2ch must be installed exactly once")
+    /// Validate the configured playback output and expected system input independently.
+    /// Inputs must be BlackHole itself or an aggregate containing only BlackHole; this
+    /// prevents a physical microphone from entering the documented loopback path.
+    static func requireConfiguration(playbackName: String, expectedInputName: String) throws -> AudioConfiguration {
+        let devices = try all()
+        func unique(_ name: String, role: String) throws -> AudioDevice {
+            let matches = devices.filter { $0.name == name }
+            guard matches.count == 1, let device = matches.first else {
+                throw E1Error("\(role) device \"\(name)\" must be present exactly once (see e1-driver list-devices)")
+            }
+            return device
         }
-        guard device.inputChannels > 0, device.outputChannels > 0 else {
-            throw E1Error("BlackHole 2ch must expose both input and output channels")
+
+        let playback = try unique(playbackName, role: "playback")
+        guard playback.outputChannels > 0 else {
+            throw E1Error("playback device \"\(playbackName)\" has no output channels")
         }
-        guard defaultDevice(input: true) == device.id else {
-            throw E1Error("the system default input must be BlackHole 2ch")
+        let input = try unique(expectedInputName, role: "expected input")
+        guard input.inputChannels > 0 else {
+            throw E1Error("expected input device \"\(expectedInputName)\" has no input channels")
         }
-        return device
+        guard defaultDevice(input: true) == input.id else {
+            throw E1Error("the system default input is not \"\(expectedInputName)\"")
+        }
+
+        let blackHole = try unique("BlackHole 2ch", role: "loopback")
+        guard !blackHole.uid.isEmpty else { throw E1Error("BlackHole 2ch has no device UID") }
+        let inputSubdevices = try aggregateSubdeviceUIDs(input.id)
+        if input.uid == blackHole.uid {
+            guard inputSubdevices == nil else {
+                throw E1Error("BlackHole 2ch unexpectedly exposes aggregate subdevices")
+            }
+        } else {
+            guard let subdevices = inputSubdevices else {
+                throw E1Error("expected input must be BlackHole 2ch or an Aggregate Device containing only BlackHole 2ch")
+            }
+            guard subdevices == [blackHole.uid] else {
+                throw E1Error("Aggregate Device \"\(expectedInputName)\" must contain only BlackHole 2ch; remove physical microphones and other subdevices")
+            }
+        }
+        return AudioConfiguration(playback: playback, expectedInput: input,
+                                  inputAggregateSubdeviceUIDs: inputSubdevices)
     }
 
-    /// Runtime check that the system default input remains the selected BlackHole.
+    /// Runtime check that the system default input remains the configured device.
     static func defaultInputIs(_ deviceID: AudioDeviceID) -> Bool {
         defaultDevice(input: true) == deviceID
+    }
+
+    static func aggregateSubdeviceUIDs(_ id: AudioDeviceID) throws -> [String]? {
+        var addr = address(kAudioAggregateDevicePropertyFullSubDeviceList)
+        guard AudioObjectHasProperty(id, &addr) else { return nil }
+        var value: Unmanaged<CFArray>?
+        var size = UInt32(MemoryLayout<Unmanaged<CFArray>?>.size)
+        let status = AudioObjectGetPropertyData(id, &addr, 0, nil, &size, &value)
+        guard status == noErr, let value else {
+            throw E1Error("cannot read Aggregate Device subdevices (\(status))")
+        }
+        let array = value.takeRetainedValue() as NSArray
+        let uids = array.compactMap { $0 as? String }
+        guard uids.count == array.count else { throw E1Error("Aggregate Device has malformed subdevice metadata") }
+        return uids
     }
 
     private static func string(_ id: AudioDeviceID, _ selector: AudioObjectPropertySelector) -> String {
@@ -194,7 +244,7 @@ final class AudioPlayer {
             try engine.start()
             guard boundDevice() == device.id else {
                 engine.stop()
-                throw E1Error("audio engine output is no longer bound to BlackHole 2ch")
+                throw E1Error("audio engine output is no longer bound to \(device.name)")
             }
             node.play()
         }
@@ -227,4 +277,31 @@ final class AudioPlayer {
         node.stop()
         engine.stop()
     }
+}
+
+/// Build a short, low-level tone for an audio-only route diagnostic. This uses the
+/// existing AVAudioPlayerNode playback path and never posts a keyboard event.
+func audioDiagnosticBuffer(device: AudioDevice) throws -> AVAudioPCMBuffer {
+    let channelCount = AVAudioChannelCount(min(max(device.outputChannels, 1), 2))
+    let sampleRate = device.nominalSampleRate
+    guard sampleRate.isFinite, (8_000...384_000).contains(sampleRate) else {
+        throw E1Error("playback device has no supported nominal sample rate for the audio check")
+    }
+    guard let format = AVAudioFormat(standardFormatWithSampleRate: sampleRate, channels: channelCount) else {
+        throw E1Error("cannot create the audio diagnostic format")
+    }
+    let frameCount = AVAudioFrameCount(sampleRate / 2)
+    guard let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: frameCount) else {
+        throw E1Error("cannot allocate the audio diagnostic tone")
+    }
+    buffer.frameLength = frameCount
+    let frames = Int(frameCount)
+    for channel in 0..<Int(channelCount) {
+        let samples = buffer.floatChannelData![channel]
+        for frame in 0..<frames {
+            let fade = min(1.0, min(Double(frame) / 1200.0, Double(frames - frame - 1) / 1200.0))
+            samples[frame] = Float(0.08 * max(fade, 0) * sin(2 * .pi * 440 * Double(frame) / sampleRate))
+        }
+    }
+    return buffer
 }

@@ -1,19 +1,20 @@
 # Typeless Part 6
 
-This runner measures time from the configured Typeless stop gesture to the last text change in a dedicated E1 Sink window. It replays the fixed AASR-Bench sample: 150 public clips, 67 English and 83 Mandarin. The existing audio playback, channel handling, 1.5 second lead-in, 0.5 second tail, MachClock timestamps, and score normalization are retained.
+This runner measures time from the configured Typeless stop gesture to the last text change in a dedicated E1 Sink window. It replays the fixed AASR-Bench sample: 150 public clips, 67 English and 83 Mandarin. Playback uses the existing AVAudioEngine path, channel handling, 1.5 second lead-in, 0.5 second tail, MachClock timestamps, and score normalization.
 
 Part 6 uses a separate v2 work area at `$W6/v2`. It does not inspect Typeless preferences, history, dictionary, cache, or logs. Parts 1–3 keep their legacy runner.
 
 ## Before running
 
 1. Install and sign in to Typeless Pro. Confirm the account plan and enabled languages yourself.
-2. In Typeless, manually select one supported shortcut key and its `hold` or `toggle` mode. The example below assumes `fn` held down. The runner will not guess or try alternate shortcuts. Toggle uses one 40 ms press.
-3. In macOS Keyboard settings, set the 🌐/Fn key action to **Do Nothing**. In Sound settings, set the system default input to **BlackHole 2ch**. In Typeless, select System Default or BlackHole 2ch as its microphone.
-4. Allow the native Terminal app running the command under **System Settings → Privacy & Security → Accessibility**. `prepare` only checks this permission; it does not request or change it. The runner never opens a microphone.
-5. Quit other dictation apps yourself. Do not use the Mac during playback. Keep the E1 Sink window in front and use a blank dedicated Sink window.
-6. Note the account plan, Typeless languages and input, personal dictionary and writing style state, Wi-Fi or Ethernet, VPN state, and rough region. Unknown values can stay `unknown`.
+2. In Audio MIDI Setup, manually create an Aggregate Device named **Benchmark Input** and include **BlackHole 2ch only**. Do not include a physical microphone or another subdevice. The runner checks the Aggregate Device; it never creates or edits it.
+3. In macOS Sound settings, set the default input to **Benchmark Input**. Leave the default output on your normal speakers or dock. The runner routes playback directly to BlackHole 2ch, so silence from the physical speakers during benchmark playback is expected.
+4. In Typeless, select **Benchmark Input** as its microphone, or verify that Auto-detect resolves to Benchmark Input. Turn **Mute when dictating** off. Set the **Dictate** shortcut to **Fn** and choose **Toggle** mode.
+5. In macOS Keyboard settings, set the 🌐/Fn key action to **Do Nothing**. Allow the native Terminal app running the command under **System Settings → Privacy & Security → Accessibility**. `prepare` only checks this permission; it does not request or change it. The runner never opens a microphone.
+6. Quit other dictation apps yourself. Do not use the Mac during playback. Keep the E1 Sink window in front and use a blank dedicated Sink window.
+7. Note the account plan, Typeless languages and input, personal dictionary and writing style state, Wi-Fi or Ethernet, VPN state, and rough region. Unknown values can stay `unknown`.
 
-The runner checks the fixed Typeless app bundle, BlackHole channels/default input, Accessibility post-event access, and compiles a clean local driver before downloading data. It does not launch, quit, or reset Typeless, change system settings, request permissions, or install software. If Typeless needs to be reset, do it by hand.
+The runner checks the fixed Typeless app bundle, playback output channels, expected input channels and default-input selection, that Benchmark Input contains only BlackHole 2ch, Accessibility post-event access, and compiles a clean local driver before downloading data. It does not launch, quit, or reset Typeless, change system settings, request permissions, or install software. If Typeless needs to be reset, do it by hand.
 
 ## Run in order
 
@@ -22,15 +23,19 @@ From a native Terminal window in the checkout:
 ```bash
 cd "$HOME/code/voxt-m5-v214/code/e1" &&
 export W6="$HOME/code/typeless-run" &&
-python3 -B hardware/typeless.py prepare "$W6" --key fn --trigger hold &&
+python3 -B hardware/typeless.py prepare "$W6" &&
 caffeinate -dimsu python3 -B hardware/typeless.py smoke "$W6" --lang en &&
 caffeinate -dimsu python3 -B hardware/typeless.py pilot "$W6" &&
 python3 -B hardware/typeless.py llmcheck "$W6"
 ```
 
-`prepare` downloads the fixed sample and selects 16 deterministic pilot clips from the same pinned dataset revision. It writes the plan and all new protocol files under `$W6/v2`; the public audio cache remains under `$W6/audio`. An existing workspace must be private and owned by you. Do not reuse it after changing the shortcut, app, runner, sample, or protocol; choose a new `$W6` instead.
+The defaults are playback **BlackHole 2ch**, expected input **Benchmark Input**, shortcut **Fn Toggle**, one 40 ms tap to start and another to stop. To choose a different supported shortcut or device name, pass explicit `--key`, `--trigger`, `--playback-device`, or `--expected-input-device` options to `prepare`; the runner uses only those selections and never discovers or switches shortcuts automatically. The expected input must be BlackHole 2ch itself or an Aggregate Device containing only BlackHole 2ch.
 
-The command accepts manual declaration flags: `--account-plan`, `--languages`, `--typeless-input`, `--personal-dictionary`, `--writing-style`, `--network-type`, `--vpn`, and `--region`. Set them only from what you checked by hand; their default is `unknown`. In the full source checkout, `hardware/v214.py ACTION W --part 6` dispatches to this same runner. The standalone form above also works in the source-only package.
+For an audio-only route check after building, run `bash build.sh --typeless`, then `build/typeless/e1-driver list-devices` and `build/typeless/e1-driver audio-check`. `audio-check` plays a short tone to the selected playback device, validates the configured system input, and sends no Typeless shortcut. Pass the same `--playback-device` and `--expected-input-device` values if you overrode the defaults. With the default playback route, the tone is sent to BlackHole and will be silent on the physical speakers.
+
+`prepare` downloads the fixed sample and selects 16 deterministic pilot clips from the same pinned dataset revision. It writes the plan and all new protocol files under `$W6/v2`; the public audio cache remains under `$W6/audio`. An existing workspace must be private and owned by you. Do not reuse it after changing the shortcut, either device, app, runner, sample, or protocol; choose a new `$W6` instead.
+
+The command also accepts manual declaration flags: `--account-plan`, `--languages`, `--typeless-input`, `--personal-dictionary`, `--writing-style`, `--network-type`, `--vpn`, and `--region`. Set them only from what you checked by hand; their default is `unknown`. In the full source checkout, `hardware/v214.py ACTION W --part 6` dispatches to this same runner. The standalone form above also works in the source-only package.
 
 `smoke` plays one shortest pilot clip for the chosen language once. It is only a wiring check, not a scored result or pilot pass. Each smoke session asks you to confirm that Typeless is idle; after an interrupted or failed session, reset Typeless manually before confirming.
 
