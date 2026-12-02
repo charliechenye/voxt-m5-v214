@@ -139,60 +139,33 @@ struct RunAbort: Error {
     let routeLost: Bool
 }
 
-/// Strict attempts are one file per session. Rewriting the private snapshot after
-/// each row lets a newly observed late write invalidate the preceding row safely.
+/// Strict attempts use an exclusive results file for one language session.
 final class StrictResultWriter {
-    private let path: String
-    private(set) var rows: [[String: Any]] = []
+    private let fd: Int32
 
     init(path: String) throws {
-        var info = stat()
-        guard lstat(path, &info) != 0 && errno == ENOENT else {
-            throw E1Error("strict results file already exists; start a new session")
-        }
-        let fd = open(path, O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW, 0o600)
+        fd = open(path, O_CREAT | O_EXCL | O_APPEND | O_WRONLY | O_NOFOLLOW, 0o600)
         guard fd >= 0 else { throw E1Error("cannot create strict results file: \(String(cString: strerror(errno)))") }
-        close(fd)
-        self.path = path
+        var info = stat()
+        guard fstat(fd, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG,
+              fchmod(fd, 0o600) == 0 else {
+            close(fd)
+            throw E1Error("strict results path is not a private regular file")
+        }
     }
+
+    deinit { close(fd) }
 
     func append(_ row: [String: Any]) throws {
-        rows.append(row)
-        try flush()
-    }
-
-    func markPreviousLate() throws {
-        guard !rows.isEmpty else { return }
-        rows[rows.count - 1]["late_write"] = true
-        rows[rows.count - 1]["late_mutation"] = true
-        try flush()
-    }
-
-    private func flush() throws {
-        let temp = "\(path).\(UUID().uuidString).tmp"
-        let fd = open(temp, O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW, 0o600)
-        guard fd >= 0 else { throw E1Error("cannot create strict result snapshot") }
-        defer {
-            close(fd)
-            unlink(temp)
-        }
-        for row in rows {
-            let data = JSONLine.encode(row)
-            try data.withUnsafeBytes { raw in
-                var offset = 0
-                while offset < raw.count {
-                    let n = write(fd, raw.baseAddress! + offset, raw.count - offset)
-                    if n < 0 && errno == EINTR { continue }
-                    guard n > 0 else { throw E1Error("cannot write strict result snapshot") }
-                    offset += n
-                }
+        let data = JSONLine.encode(row)
+        try data.withUnsafeBytes { raw in
+            var offset = 0
+            while offset < raw.count {
+                let written = write(fd, raw.baseAddress! + offset, raw.count - offset)
+                if written < 0 && errno == EINTR { continue }
+                guard written > 0 else { throw E1Error("cannot append strict result row") }
+                offset += written
             }
-        }
-        guard fsync(fd) == 0 else { throw E1Error("cannot sync strict result snapshot") }
-        var current = stat()
-        guard lstat(path, &current) == 0, (current.st_mode & S_IFMT) == S_IFREG,
-              rename(temp, path) == 0 else {
-            throw E1Error("cannot atomically update strict result snapshot")
         }
     }
 }
@@ -343,7 +316,6 @@ final class Runner {
         for (index, segment) in todo.enumerated() {
             let row = runSegment(segment)
             if options.strict {
-                if (row["late_changes_prev"] as? Int ?? 0) > 0 { try strictOut?.markPreviousLate() }
                 try strictOut?.append(row)
             } else {
                 out.append(row)
@@ -501,6 +473,7 @@ final class Runner {
                 row["changes_before_keydown"] = true
                 row["n_changes_before_keydown"] = afterClear
                 row["late_write"] = true
+                row["late_mutation"] = true
                 throw RunAbort(status: 3, reason: "text changed after clear and before key-down; segment attribution is unsafe",
                                kind: "late_write", focusLost: false, routeLost: false)
             }
@@ -510,6 +483,21 @@ final class Runner {
         dictationOpen = true
         row["t_keydown"] = tKeydown
         if options.strict { try checkStrictState() }
+        if options.strict {
+            let afterClearBeforeKeydown = sink.events.filter {
+                $0.kind == .text && $0.t > clearT && $0.t < tKeydown
+            }
+            if !afterClearBeforeKeydown.isEmpty {
+                row["late_changes_prev"] = lateBeforeClear + afterClearBeforeKeydown.count
+                row["changes_before_keydown"] = true
+                row["n_changes_before_keydown"] = afterClearBeforeKeydown.count
+                row["late_write"] = true
+                row["late_mutation"] = true
+                throw RunAbort(status: 3,
+                               reason: "text changed after clear and before key-down; session attribution is unsafe",
+                               kind: "late_write", focusLost: false, routeLost: false)
+            }
+        }
         let (tAudioStart, tAudioEnd) = try play(audio)
         row["t_audio_start"] = tAudioStart
         row["t_audio_end"] = tAudioEnd
@@ -557,7 +545,16 @@ final class Runner {
         row["final_text"] = finalText
         row["n_changes"] = changes.count
         row["n_changes_before_stop"] = changes.filter { $0.t < tStop }.count
-        row["n_changes_before_keydown"] = window.filter { $0.kind == .text && $0.t < tKeydown }.count
+        let beforeKeydown = window.filter {
+            $0.kind == .text && $0.t > clearT && $0.t < tKeydown
+        }
+        row["n_changes_before_keydown"] = beforeKeydown.count
+        if !beforeKeydown.isEmpty {
+            row["late_changes_prev"] = lateBeforeClear + beforeKeydown.count
+            row["changes_before_keydown"] = true
+            row["late_write"] = true
+            row["late_mutation"] = true
+        }
         row["focus_lost"] = observed.contains { $0.kind == .focus && $0.key == false }
         row["late_changes_after_observe"] = lateChanges.count
         if !lateChanges.isEmpty { row["late_write"] = true; row["late_mutation"] = true }
@@ -605,9 +602,12 @@ final class Runner {
             row["calibration"] = calibration
         }
 
-        if options.strict && (row["focus_lost"] as? Bool == true || !lateChanges.isEmpty) {
+        if options.strict && ((row["focus_lost"] as? Bool == true || !lateChanges.isEmpty
+                              || (row["n_changes_before_keydown"] as? Int ?? 0) > 0)) {
             let lost = row["focus_lost"] as? Bool == true
-            throw RunAbort(status: 3, reason: lost ? "E1 Sink focus was lost during observation" : "late Typeless text arrived after the observation boundary",
+            throw RunAbort(status: 3, reason: lost ? "E1 Sink focus was lost during observation"
+                               : (lateChanges.isEmpty ? "text changed before key-down; session attribution is unsafe"
+                                  : "late Typeless text arrived after the observation boundary"),
                            kind: lost ? "focus_lost" : "late_write", focusLost: lost, routeLost: false)
         }
 

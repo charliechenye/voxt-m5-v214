@@ -45,8 +45,8 @@ score = _load_python_source("score", E1 / "score.py")
 SAMPLE = REPO / "data/e1/aasr-test.jsonl"
 APP = Path("/Applications/Typeless.app")
 BUILD = E1 / "build/typeless"
-PROTOCOL_VERSION = "typeless-v2.1"
-SCHEMA_VERSION = 4
+PROTOCOL_VERSION = "typeless-v2.2"
+SCHEMA_VERSION = 5
 OFFICIAL_COUNT = {"en": 67, "zh": 83}
 ALLOWED_KEYS = {"fn", "right_option", "right_command", "right_control"}
 ALLOWED_TRIGGERS = {"hold", "toggle"}
@@ -610,7 +610,8 @@ def validate_plan(root: Path) -> tuple[dict, Path, Path]:
 
 
 def _confirm_manual_idle() -> None:
-    answer = input("Confirm Typeless is idle; after a failed or interrupted session, confirm you manually reset it. Type READY: ")
+    answer = input("Confirm previous Driver/Sink processes have stopped and Typeless is idle; "
+                   "after a failed or interrupted session, confirm you manually reset it. Type READY: ")
     if answer.strip() != "READY":
         raise TypelessError("operator did not confirm Typeless is idle")
 
@@ -642,10 +643,70 @@ def _child_directories(root: Path, relative: str) -> list[Path]:
     return children
 
 
+def _discard_reason(exit_code) -> str:
+    if exit_code is None:
+        return "interrupted"
+    if isinstance(exit_code, int) and not isinstance(exit_code, bool):
+        return {1: "startup_failure", 2: "driver_fault", 3: "interference",
+                130: "interrupted"}.get(exit_code, "interrupted" if exit_code < 0 else "unknown_exit")
+    return "unknown_exit"
+
+
+def _session_disposition(metadata, load_accepted, protocol: dict) -> tuple[str, str | None, list, list, str | None]:
+    """Discard abnormal sessions before reading partial results; validate accepted rows fully."""
+    if metadata is None:
+        return "discarded", "startup_failure", [], [], None
+    exit_code = metadata.get("exit_status")
+    finished = (isinstance(metadata.get("finished_utc"), str) and bool(metadata["finished_utc"])
+                and isinstance(exit_code, int) and not isinstance(exit_code, bool))
+    if not finished:
+        return "discarded", _discard_reason(exit_code), [], [], None
+    if exit_code not in (0, 4):
+        return "discarded", _discard_reason(exit_code), [], [], None
+    if not isinstance(metadata.get("results_sha256"), str):
+        raise TypelessError("completed session receipt has no results hash")
+
+    manifest, rows, results_hash = load_accepted()
+    if not manifest or len(rows) > len(manifest):
+        raise TypelessError("accepted session has an impossible result sequence")
+    classifications = [score.v2_attempt_class(row, protocol) for row in rows]
+
+    def prefix_is_valid(stop: int) -> bool:
+        for index in range(stop):
+            expected = "warmup_success" if manifest[index]["phase"] == "warmup" else "success"
+            if classifications[index]["class"] != expected:
+                return False
+        return True
+
+    if exit_code == 0:
+        if len(rows) != len(manifest) or not prefix_is_valid(len(rows)):
+            raise TypelessError("normally completed session has an incomplete or invalid result sequence")
+        return "accepted", None, manifest, rows, results_hash
+
+    if not rows:
+        raise TypelessError("exit-4 session has no terminal product failure")
+    terminal_index = len(rows) - 1
+    terminal = rows[-1]
+    terminal_class = classifications[-1]["class"]
+    if not prefix_is_valid(terminal_index):
+        raise TypelessError("exit-4 session has an invalid measured prefix")
+    if manifest[terminal_index]["phase"] == "warmup":
+        if (terminal["status"] not in ("empty", "timeout") or terminal_class != "warmup_failure"
+                or classifications[-1]["reasons"] != ["warmup_noncompletion"]
+                or any(row["phase"] != "warmup" for row in manifest[:len(rows)])):
+            raise TypelessError("exit-4 warm-up failure has an invalid result sequence")
+        return "discarded", "warmup_failure", [], [], None
+    if terminal_class not in ("empty", "timeout") or terminal["status"] != terminal_class:
+        raise TypelessError("exit-4 session does not end in one valid scored empty/timeout outcome")
+    return "accepted", None, manifest, rows, results_hash
+
+
 def _load_sessions(root: Path, relative: str, fingerprint: str, *, run_id: str | None = None,
-                   lang: str | None = None, allow_unsealed=False) -> list[dict]:
-    """Read only one phase's sessions and validate their receipts, manifests, and result prefixes."""
+                   lang: str | None = None, protocol: dict | None = None) -> list[dict]:
+    """Load accepted outcomes and count discarded sessions without reading their partial rows."""
     phase = Path(relative).name
+    if protocol is None:
+        protocol = PILOT_PROTOCOL if phase == "pilot" else STATIC_PROTOCOL
     sessions, session_ids = [], set()
     for parent in _child_directories(root, relative):
         if run_id is not None and parent.name != run_id:
@@ -668,60 +729,83 @@ def _load_sessions(root: Path, relative: str, fingerprint: str, *, run_id: str |
             metadata_path = safe_file(root, f"{base}/session.json")
             result_path = safe_file(root, f"{base}/results.jsonl")
             manifest_path = safe_file(root, f"{base}/manifest.jsonl")
-            if not metadata_path.is_file():
-                if any(session.iterdir()):
-                    raise TypelessError(f"session has no start receipt and cannot be recovered safely: {session}")
-                continue
-            try:
-                metadata = json.loads(metadata_path.read_text())
-                session_id = str(uuid.UUID(metadata.get("session_id", "")))
-            except (OSError, ValueError, TypeError, AttributeError) as error:
-                raise TypelessError(f"session receipt is malformed: {metadata_path}") from error
-            attempt = metadata.get("attempt") if isinstance(metadata, dict) else None
-            if (not isinstance(metadata, dict) or metadata.get("plan_fingerprint") != fingerprint
-                    or metadata.get("run_id") != parent.name or metadata.get("phase") != phase
-                    or metadata.get("language") != session_lang or metadata.get("session_id") != session_id
-                    or not isinstance(attempt, int) or isinstance(attempt, bool) or attempt < 1):
-                raise TypelessError(f"session identity differs from the current plan: {session}")
-            if session_id in session_ids:
-                raise TypelessError(f"session UUID is repeated in {relative}: {session_id}")
-            session_ids.add(session_id)
-            if not manifest_path.is_file() or metadata.get("manifest_sha256") != sha256(manifest_path):
-                raise TypelessError(f"session manifest changed or is missing: {session}")
-            manifest = read_jsonl(manifest_path)
-            if any(not isinstance(row, dict) for row in manifest):
-                raise TypelessError(f"session manifest is malformed: {manifest_path}")
-            warmups = sum(row.get("phase") == "warmup" for row in manifest)
-            scored = sum(row.get("phase") == "scored" for row in manifest)
-            if (metadata.get("warmup_count") != warmups or metadata.get("scored_count") != scored
-                    or any(row.get("lang") != session_lang
-                           or not isinstance(row.get("id"), str)
-                           or row.get("phase") not in ("warmup", "scored")
-                           or not isinstance(row.get("source_record_id"), str) for row in manifest)
-                    or len({row["id"] for row in manifest}) != len(manifest)):
-                raise TypelessError(f"session manifest differs from its start receipt: {manifest_path}")
+            metadata = None
+            if metadata_path.is_file():
+                try:
+                    metadata = json.loads(metadata_path.read_text())
+                    session_id = str(uuid.UUID(metadata.get("session_id", "")))
+                except (OSError, ValueError, TypeError, AttributeError) as error:
+                    raise TypelessError(f"session receipt is malformed: {metadata_path}") from error
+                attempt = metadata.get("attempt") if isinstance(metadata, dict) else None
+                if (not isinstance(metadata, dict) or metadata.get("plan_fingerprint") != fingerprint
+                        or metadata.get("run_id") != parent.name or metadata.get("phase") != phase
+                        or metadata.get("language") != session_lang or metadata.get("session_id") != session_id
+                        or not isinstance(attempt, int) or isinstance(attempt, bool) or attempt < 1):
+                    raise TypelessError(f"session identity differs from the current plan: {session}")
+                if session_id in session_ids:
+                    raise TypelessError(f"session UUID is repeated in {relative}: {session_id}")
+                session_ids.add(session_id)
 
-            sealed = (metadata.get("finished_utc") is not None and "exit_status" in metadata
-                      and "results_sha256" in metadata)
-            if not sealed and not allow_unsealed:
-                raise TypelessError(f"session is unsealed and requires interrupted-session recovery: {session}")
-            rows = read_jsonl(result_path) if result_path.is_file() else []
-            results_hash = sha256(result_path) if result_path.is_file() else None
-            if sealed and metadata.get("results_sha256") != results_hash:
-                raise TypelessError(f"session results changed or are missing: {result_path}")
-            if not sealed and metadata.get("results_sha256") not in (None, results_hash):
-                raise TypelessError(f"unsealed session results changed after startup: {result_path}")
-            if len(rows) > len(manifest):
-                raise TypelessError(f"session results are longer than its manifest: {result_path}")
-            for row, expected in zip(rows, manifest):
-                if (row.get("session_id") != session_id or row.get("run_id") != parent.name
-                        or row.get("attempt") != attempt or row.get("lang") != session_lang
-                        or row.get("id") != expected.get("id") or row.get("phase") != expected.get("phase")
-                        or row.get("source_record_id") != expected.get("source_record_id")):
-                    raise TypelessError(f"result row provenance differs from its manifest: {result_path}")
+            def load_accepted():
+                if not manifest_path.is_file() or metadata.get("manifest_sha256") != sha256(manifest_path):
+                    raise TypelessError(f"accepted session manifest changed or is missing: {manifest_path}")
+                manifest = read_jsonl(manifest_path)
+                if any(not isinstance(row, dict) for row in manifest):
+                    raise TypelessError(f"accepted session manifest is malformed: {manifest_path}")
+                warmups = sum(row.get("phase") == "warmup" for row in manifest)
+                scored = sum(row.get("phase") == "scored" for row in manifest)
+                phases = [row.get("phase") for row in manifest]
+                if (metadata.get("warmup_count") != warmups or metadata.get("scored_count") != scored
+                        or any(row.get("lang") != session_lang
+                               or not isinstance(row.get("id"), str)
+                               or row.get("phase") not in ("warmup", "scored")
+                               or not isinstance(row.get("source_record_id"), str) for row in manifest)
+                        or len({row["id"] for row in manifest}) != len(manifest)
+                        or phases != sorted(phases, key=lambda item: item != "warmup")):
+                    raise TypelessError(f"accepted session manifest differs from its start receipt: {manifest_path}")
+                if not result_path.is_file():
+                    raise TypelessError(f"accepted session results are missing: {result_path}")
+                results_hash = sha256(result_path)
+                if metadata.get("results_sha256") != results_hash:
+                    raise TypelessError(f"accepted session results changed: {result_path}")
+                rows = read_jsonl(result_path)
+                if any(not isinstance(row, dict) for row in rows) or len(rows) > len(manifest):
+                    raise TypelessError(f"accepted session result sequence is malformed: {result_path}")
+                for row, expected in zip(rows, manifest):
+                    if (row.get("session_id") != session_id or row.get("run_id") != parent.name
+                            or row.get("attempt") != attempt or row.get("lang") != session_lang
+                            or row.get("id") != expected.get("id") or row.get("phase") != expected.get("phase")
+                            or row.get("source_record_id") != expected.get("source_record_id")):
+                        raise TypelessError(f"accepted result provenance differs from its manifest: {result_path}")
+                if phase in ("main", "pilot"):
+                    pilot_rows = read_jsonl(safe_file(root, "v2/pilot-samples.jsonl", required=True))
+                    warmups, _ = _pilot_warmup_and_scored(pilot_rows, session_lang)
+                    if phase == "pilot":
+                        scored_rows = [row for row in pilot_rows
+                                       if row.get("lang") == session_lang and row.get("pilot_phase") == "scored"]
+                    else:
+                        official = read_jsonl(safe_file(root, "v2/samples.jsonl", required=True))
+                        ids = [row["id"] for row in manifest if row["phase"] == "scored"]
+                        official_by_id = {row["id"]: row for row in official if row.get("lang") == session_lang}
+                        if (not ids or len(ids) != len(set(ids))
+                                or any(ident not in official_by_id for ident in ids)):
+                            raise TypelessError(f"accepted session manifest has unexpected sample IDs: {manifest_path}")
+                        chosen = set(ids)
+                        scored_rows = [row for row in official
+                                       if row.get("lang") == session_lang and row.get("id") in chosen]
+                        if [row["id"] for row in scored_rows] != ids:
+                            raise TypelessError(f"accepted session manifest is outside fixed sample order: {manifest_path}")
+                    expected, _ = phase_manifest(scored_rows, warmups, root, session)
+                    if manifest != expected:
+                        raise TypelessError(f"accepted session manifest differs from the fixed plan: {manifest_path}")
+                return manifest, rows, results_hash
+
+            disposition, reason, manifest, rows, results_hash = _session_disposition(
+                metadata, load_accepted, protocol)
             sessions.append({"run_id": parent.name, "lang": session_lang, "path": session,
-                             "metadata": metadata, "manifest": manifest, "rows": rows,
-                             "result_path": result_path, "results_sha256": results_hash, "sealed": sealed})
+                             "metadata": metadata or {}, "manifest": manifest, "rows": rows,
+                             "result_path": result_path, "results_sha256": results_hash,
+                             "disposition": disposition, "discard_reason": reason})
     return sessions
 
 
@@ -809,7 +893,7 @@ def phase_manifest(rows: list[dict], warmups: list[dict], root: Path,
 def run_session(root: Path, plan: dict, driver: Path, sink_exe: Path, *, category: str,
                 session_parent: Path, lang: str, scored_rows: list[dict], warmup_rows: list[dict],
                 settle_s: int, deadline_base_s: int, smoke=False, operator_confirm=False,
-                attempt_no: int = 1) -> tuple[int, Path, list[dict]]:
+                attempt_no: int = 1, pilot_validation_sha256: str | None = None) -> tuple[int, Path, list[dict]]:
     if operator_confirm:
         _confirm_manual_idle()
     session_id = str(uuid.uuid4())
@@ -831,6 +915,8 @@ def run_session(root: Path, plan: dict, driver: Path, sink_exe: Path, *, categor
                     "language": lang, "started_utc": utc_now(),
                     "manifest_sha256": sha256(root / f"v2/{category}/{session_parent.name}/{lang}/manifest.jsonl"),
                     "warmup_count": warmup_count, "scored_count": len(scored_rows)}
+    if pilot_validation_sha256 is not None:
+        session_meta["pilot_validation_sha256"] = pilot_validation_sha256
     atomic_write(root, f"v2/{category}/{session_parent.name}/{lang}/session.json", json_bytes(session_meta))
     with (root / driver_log_rel).open("xb") as driver_log, (root / sink_log_rel).open("xb") as sink_log:
         os.chmod(root / driver_log_rel, 0o600)
@@ -974,10 +1060,15 @@ def smoke(workdir: Path, lang: str) -> int:
                                         lang=lang, scored_rows=[row], warmup_rows=[], settle_s=3,
                                         deadline_base_s=15, smoke=True, operator_confirm=True,
                                         attempt_no=1)
-        result = rows[-1] if rows else {}
+        result = rows[0] if len(rows) == 1 and isinstance(rows[0], dict) else {}
         protocol = {**plan["protocol"], "settle_s": 3, "deadline_base_s": 15}
         classification = score.v2_attempt_class(result, protocol)
-        passed = code == 0 and result.get("id") == row["id"] and classification["class"] == "success"
+        duration = result.get("audio_duration_s")
+        duration_matches = (isinstance(duration, (int, float)) and not isinstance(duration, bool)
+                            and math.isfinite(duration) and abs(duration - row["duration_s"]) <= 0.001)
+        passed = (code == 0 and len(rows) == 1 and result.get("id") == row["id"]
+                  and result.get("lang") == lang and result.get("phase") == "scored"
+                  and duration_matches and classification["class"] == "success")
         timing = score.v2_timing(result, classification)
         print(f"Outcome: {classification['class']}; status={result.get('status')}; "
               f"focus_lost={result.get('focus_lost')}; route_lost={result.get('route_lost')}; "
@@ -986,6 +1077,10 @@ def smoke(workdir: Path, lang: str) -> int:
               f"first_wait_ms={timing['wait_first_ms']}; final_wait_ms={timing['wait_final_ms']}")
         if passed:
             print(f"Transcript: {result.get('final_text', '')}\nReference: {row.get('reference', '')}")
+        elif len(rows) != 1:
+            print(f"Smoke returned {len(rows)} rows; expected exactly one")
+        elif not duration_matches:
+            print(f"Smoke audio duration differs from manifest: {duration!r} vs {row['duration_s']}")
         print("TYPELESS_SMOKE_PASS" if passed else "TYPELESS_SMOKE_FAIL")
         return 0 if passed else (code or 1)
 
@@ -993,9 +1088,11 @@ def smoke(workdir: Path, lang: str) -> int:
 def pilot(workdir: Path) -> int:
     root = private_directory(workdir)
     with locked_workspace(root):
+        if _formal_session_started(root):
+            raise TypelessError("pilot is frozen after the first formal session; use a new workspace for a new pilot")
         plan, driver, sink = validate_plan(root)
         ensure_dir(root, "v2/pilot")
-        previous_sessions = _load_sessions(root, "v2/pilot", plan["fingerprint"], allow_unsealed=True)
+        previous_sessions = _load_sessions(root, "v2/pilot", plan["fingerprint"], protocol=PILOT_PROTOCOL)
         pilot_rows = read_jsonl(root / "v2/pilot-samples.jsonl")
         run_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ-") + str(uuid.uuid4())
         run = root / f"v2/pilot/{run_id}"
@@ -1018,90 +1115,142 @@ def _latest_pilot(root: Path) -> Path | None:
 
 
 def _read_pilot_run(root: Path, run: Path, pilot_rows: list[dict], fingerprint: str):
-    failures, rows, hashes = set(), [], {}
-    sessions = _load_sessions(root, "v2/pilot", fingerprint, run_id=run.name)
+    failures, rows, hashes, by_lang = set(), [], {}, {}
+    sessions = _load_sessions(root, "v2/pilot", fingerprint, run_id=run.name, protocol=PILOT_PROTOCOL)
     for lang in ("en", "zh"):
         matches = [session for session in sessions if session["lang"] == lang]
-        if len(matches) != 1:
+        if len(matches) != 1 or matches[0]["disposition"] != "accepted":
             failures.add("pilot_session_incomplete")
             hashes[lang] = None
             continue
         session = matches[0]
+        by_lang[lang] = session
         metadata = session["metadata"]
         hashes[lang] = session["results_sha256"]
-        if not session["sealed"] or metadata.get("exit_status") != 0:
+        if metadata.get("exit_status") != 0:
             failures.add("pilot_receipt_invalid")
         warmups, scored = _pilot_warmup_and_scored(pilot_rows, lang)
         expected, _ = phase_manifest(scored, warmups, root, session["path"])
         if session["manifest"] != expected or len(session["rows"]) != len(expected):
             failures.add("pilot_row_order_invalid")
-            continue
-        for row, item in zip(session["rows"], expected):
-            if (not isinstance(row.get("audio_duration_s"), (int, float))
-                    or isinstance(row.get("audio_duration_s"), bool)
-                    or not math.isfinite(row["audio_duration_s"])
-                    or abs(row["audio_duration_s"] - item["duration_s"]) > 0.001):
+        for result, item in zip(session["rows"], expected):
+            duration = result.get("audio_duration_s")
+            if (not isinstance(duration, (int, float)) or isinstance(duration, bool)
+                    or not math.isfinite(duration) or abs(duration - item["duration_s"]) > 0.001):
                 failures.add("pilot_audio_duration_invalid")
-            rows.append(row)
-    return rows, sorted(failures), hashes
+            rows.append(result)
+    return rows, sorted(failures), hashes, by_lang
+
+
+def _pilot_calibration_mismatches(row: dict) -> list[tuple[int, object, object]]:
+    mismatches = []
+    last, stop = row.get("t_last"), row.get("t_stop")
+    valid_times = (isinstance(last, int) and not isinstance(last, bool)
+                   and isinstance(stop, int) and not isinstance(stop, bool))
+    final_text = row.get("final_text")
+    text_length = len(final_text.encode("utf-8")) if isinstance(final_text, str) else -1
+    calibration = row.get("calibration")
+    for window in (3, 5, 10):
+        item = calibration.get(str(window)) if isinstance(calibration, dict) else None
+        recorded_final = item.get("final_last_mutation_ms") if isinstance(item, dict) else None
+        valid_number = (isinstance(recorded_final, (int, float)) and not isinstance(recorded_final, bool)
+                        and math.isfinite(recorded_final))
+        valid = (isinstance(item, dict) and isinstance(final_text, str) and valid_times
+                 and item.get("same_as_15s") is True
+                 and item.get("short_text_length") == text_length
+                 and isinstance(item.get("short_text_length"), int)
+                 and not isinstance(item.get("short_text_length"), bool)
+                 and isinstance(item.get("short_observe_end"), int)
+                 and not isinstance(item.get("short_observe_end"), bool)
+                 and item.get("last_mutation_after_short_ms") is None
+                 and valid_number)
+        if valid:
+            expected_end = max(last, stop) + window * 1_000_000_000
+            expected_final = (last - stop) / 1e6
+            valid = (abs(item["short_observe_end"] - expected_end) <= 1_000_000
+                     and abs(recorded_final - expected_final) <= 0.001)
+        if not valid:
+            after_short = item.get("last_mutation_after_short_ms") if isinstance(item, dict) else None
+            mismatches.append((window, recorded_final, after_short))
+    return mismatches
+
+
+def _has_late_text(row: dict) -> bool:
+    return (row.get("late_changes_after_observe") not in (0, None)
+            or row.get("late_mutation") is True or row.get("late_write") is True
+            or row.get("changes_before_keydown") is True
+            or row.get("n_changes_before_keydown") not in (0, None)
+            or row.get("late_changes_prev") not in (0, None))
 
 
 def llmcheck(workdir: Path) -> int:
     root = private_directory(workdir)
     with locked_workspace(root):
+        formal_started = _formal_session_started(root)
         plan, _, _ = validate_plan(root)
         run = _latest_pilot(root)
         pilot_rows = read_jsonl(root / "v2/pilot-samples.jsonl")
         failures = ["pilot_missing"] if run is None else []
-        attempts, hashes = [], {lang: None for lang in ("en", "zh")}
+        attempts, hashes, pilot_sessions = [], {lang: None for lang in ("en", "zh")}, {}
         run_id = run.name if run else None
         if run is not None:
             try:
-                attempts, failures, hashes = _read_pilot_run(root, run, pilot_rows, plan["fingerprint"])
+                attempts, failures, hashes, pilot_sessions = _read_pilot_run(
+                    root, run, pilot_rows, plan["fingerprint"])
             except (TypelessError, OSError, ValueError, TypeError, KeyError, AttributeError):
                 failures = ["pilot_session_malformed"]
+
         manifest = [row for row in pilot_rows if row.get("pilot_phase") == "scored"]
         warmups = [row for row in attempts if row.get("phase") == "warmup"]
         for row in warmups:
             if score.v2_attempt_class(row, PILOT_PROTOCOL)["class"] != "warmup_success":
-                failures.append("pilot_attempt_invalid")
+                failures.append("pilot_warmup_invalid")
         try:
             report, classified = score.score_v2(
                 manifest, [row for row in attempts if row.get("phase") == "scored"],
                 protocol=PILOT_PROTOCOL, return_classifications=True)
         except (ValueError, TypeError, KeyError, AttributeError):
             failures.append("pilot_scoring_invalid")
-            report = {"per_lang": {}}
-            classified = []
+            report, classified = {"per_lang": {}}, []
+
         scored = []
+        mismatched_rows, late_rows = set(), set()
         for row, classification in classified:
-            if classification["class"] != "success":
-                failures.append("pilot_attempt_invalid")
-                continue
-            scored.append(row)
-            calibration = row.get("calibration")
-            if not isinstance(calibration, dict):
+            row_id = str(row.get("id", "unknown"))
+            for window, recorded, after_short in _pilot_calibration_mismatches(row):
+                mismatched_rows.add(row_id)
                 failures.append("pilot_calibration_invalid")
-                continue
-            if (not isinstance(row.get("t_last"), int) or isinstance(row.get("t_last"), bool)
-                    or not isinstance(row.get("t_stop"), int) or isinstance(row.get("t_stop"), bool)):
-                failures.append("pilot_calibration_invalid")
-                continue
-            for settle in ("3", "5", "10"):
-                cal = calibration.get(settle)
-                if (not isinstance(cal, dict) or cal.get("same_as_15s") is not True
-                        or not isinstance(cal.get("short_observe_end"), int)
-                        or isinstance(cal.get("short_observe_end"), bool)
-                        or not isinstance(cal.get("short_text_length"), int)
-                        or isinstance(cal.get("short_text_length"), bool)
-                        or cal.get("last_mutation_after_short_ms") is not None
-                        or not isinstance(cal.get("final_last_mutation_ms"), (int, float))
-                        or isinstance(cal.get("final_last_mutation_ms"), bool)
-                        or abs(cal["final_last_mutation_ms"]
-                               - (row["t_last"] - row["t_stop"]) / 1e6) > 0.001):
-                    failures.append("pilot_calibration_invalid")
-            if row.get("late_changes_after_observe") != 0 or row.get("late_mutation") is True:
+                print(f"pilot_calibration_mismatch: sample={row_id} window={window}s "
+                      f"recorded_final_last_mutation_ms={recorded!r} "
+                      f"last_mutation_after_short_ms={after_short!r}")
+            if _has_late_text(row):
+                late_rows.add(row_id)
                 failures.append("pilot_late_text")
+            if classification["class"] == "success":
+                scored.append(row)
+            else:
+                failures.append("pilot_attempt_invalid")
+
+        counts = {lang: {"warmups": sum(row.get("lang") == lang and row.get("phase") == "warmup"
+                                         for row in attempts),
+                         "scored": sum(row.get("lang") == lang and row.get("phase") == "scored"
+                                       for row in attempts)}
+                  for lang in ("en", "zh")}
+        expected_counts = {lang: (len(_pilot_warmup_and_scored(pilot_rows, lang)[0]),
+                                  len(_pilot_warmup_and_scored(pilot_rows, lang)[1]))
+                           for lang in ("en", "zh")}
+        for lang, (warmup_count, scored_count) in expected_counts.items():
+            metrics = report.get("per_lang", {}).get(lang, {})
+            if (counts[lang]["warmups"] != warmup_count or counts[lang]["scored"] != scored_count
+                    or metrics.get("success_count") != scored_count
+                    or metrics.get("expected_count") != scored_count):
+                failures.append("pilot_language_incomplete")
+
+        mismatch_rows = mismatched_rows | late_rows
+        summary = {"run_id": run_id, "plan_fingerprint": plan["fingerprint"],
+                   "results_sha256": hashes, "counts_by_language": counts,
+                   "settle_windows_s": [3, 5, 10, 15],
+                   "scored_rows_with_late_mutation_or_calibration_mismatch": len(mismatch_rows)}
         language_hints = []
         for lang in ("en", "zh"):
             print(f"\n{lang.upper()} pilot")
@@ -1127,9 +1276,15 @@ def llmcheck(workdir: Path) -> int:
             for hint in language_hints:
                 print(f"  {hint}")
         receipt = {"plan_fingerprint": plan["fingerprint"], "run_id": run_id,
-                   "results_sha256": hashes, "pass": not failures, "reasons": sorted(set(failures))}
+                   "results_sha256": hashes, "summary": summary,
+                   "pass": not failures, "reasons": sorted(set(failures))}
         receipt_path = safe_file(root, "v2/pilot-validation.json")
-        atomic_write(root, "v2/pilot-validation.json", json_bytes(receipt), replace=receipt_path.exists())
+        receipt_bytes = json_bytes(receipt)
+        if formal_started:
+            if not receipt_path.is_file() or receipt_path.read_bytes() != receipt_bytes:
+                failures.append("pilot_validation_changed_after_formal_start")
+        else:
+            atomic_write(root, "v2/pilot-validation.json", receipt_bytes, replace=receipt_path.exists())
         if failures:
             for reason in sorted(set(failures)):
                 print(f"FAIL: {reason}")
@@ -1139,17 +1294,48 @@ def llmcheck(workdir: Path) -> int:
         return 0
 
 
-def _session_attempts(sessions: list[dict], lang: str) -> list[dict]:
-    attempts = []
-    for session in sessions:
-        if session["lang"] != lang:
-            continue
-        invalidated = (session["metadata"].get("recovery") or {}).get("invalidated_last_id")
+def _validated_pilot(root: Path, plan: dict) -> tuple[dict, dict[str, dict]]:
+    receipt_path = safe_file(root, "v2/pilot-validation.json", required=True)
+    receipt = json.loads(receipt_path.read_text())
+    latest = _latest_pilot(root)
+    if (not isinstance(receipt, dict) or receipt.get("pass") is not True
+            or receipt.get("plan_fingerprint") != plan["fingerprint"]
+            or latest is None or receipt.get("run_id") != latest.name):
+        raise TypelessError("latest pilot has no matching PASS")
+    pilot_rows = read_jsonl(root / "v2/pilot-samples.jsonl")
+    _attempts, failures, hashes, sessions = _read_pilot_run(
+        root, latest, pilot_rows, plan["fingerprint"])
+    summary = receipt.get("summary")
+    counts = {lang: {"warmups": len([row for row in sessions.get(lang, {}).get("rows", [])
+                                     if row.get("phase") == "warmup"]),
+                     "scored": len([row for row in sessions.get(lang, {}).get("rows", [])
+                                    if row.get("phase") == "scored"])}
+              for lang in ("en", "zh")}
+    mismatches = set()
+    for session in sessions.values():
         for row in session["rows"]:
-            if row.get("id") == invalidated:
-                row = dict(row, late_mutation=True)
-            attempts.append(row)
-    return attempts
+            if row.get("phase") != "scored":
+                continue
+            if _pilot_calibration_mismatches(row) or _has_late_text(row):
+                mismatches.add(str(row.get("id", "unknown")))
+    summary_keys = {"run_id", "plan_fingerprint", "results_sha256", "counts_by_language",
+                    "settle_windows_s", "scored_rows_with_late_mutation_or_calibration_mismatch"}
+    if (failures or receipt.get("reasons") != [] or receipt.get("results_sha256") != hashes
+            or not isinstance(summary, dict) or set(summary) != summary_keys
+            or summary.get("run_id") != latest.name
+            or summary.get("plan_fingerprint") != plan["fingerprint"]
+            or summary.get("results_sha256") != hashes or summary.get("counts_by_language") != counts
+            or summary.get("settle_windows_s") != [3, 5, 10, 15]
+            or summary.get("scored_rows_with_late_mutation_or_calibration_mismatch") != len(mismatches)
+            or mismatches):
+        raise TypelessError("pilot validation receipt is stale or incompatible with checked pilot results")
+    return receipt, sessions
+
+
+def _session_attempts(sessions: list[dict], lang: str) -> list[dict]:
+    return [row for session in sessions
+            if session["lang"] == lang and session["disposition"] == "accepted"
+            for row in session["rows"]]
 
 
 def _valid_product_ids(rows: list[dict], protocol: dict) -> set[str]:
@@ -1162,96 +1348,31 @@ def _valid_product_ids(rows: list[dict], protocol: dict) -> set[str]:
     return valid
 
 
-def _recover_interrupted_main(root: Path, plan: dict, session: dict) -> None:
-    run_id, lang, meta = session["run_id"], session["lang"], session["metadata"]
-    if (lang not in ("en", "zh") or meta.get("plan_fingerprint") != plan["fingerprint"]
-            or meta.get("run_id") != run_id or meta.get("phase") != "main"
-            or meta.get("language") != lang):
-        raise TypelessError("unsealed session identity differs from the current plan")
-    try:
-        session_id = str(uuid.UUID(meta["session_id"]))
-    except (KeyError, ValueError, TypeError, AttributeError) as error:
-        raise TypelessError("unsealed session UUID is invalid") from error
-    if (meta.get("session_id") != session_id or not isinstance(meta.get("attempt"), int)
-            or isinstance(meta.get("attempt"), bool) or meta["attempt"] < 1
-            or meta.get("warmup_count") != 3):
-        raise TypelessError("unsealed session start receipt is incomplete")
-
-    manifest = session["manifest"]
-    official = [row for row in read_jsonl(root / "v2/samples.jsonl") if row["lang"] == lang]
-    pilot = read_jsonl(root / "v2/pilot-samples.jsonl")
-    warmups, _ = _pilot_warmup_and_scored(pilot, lang)
-    by_id = {row["id"]: row for row in official}
-    scored = []
-    seen = set()
-    for row in manifest:
-        if row.get("phase") == "warmup":
-            continue
-        item = by_id.get(row.get("id"))
-        if item is None or item["id"] in seen:
-            raise TypelessError("unsealed session manifest has unexpected or repeated sample IDs")
-        seen.add(item["id"])
-        scored.append(item)
-    expected_manifest, _ = phase_manifest(scored, warmups, root, session["path"])
-    if manifest != expected_manifest or meta.get("scored_count") != len(scored):
-        raise TypelessError("unsealed session manifest does not match the fixed language plan")
-    if [row["id"] for row in scored] != [row["id"] for row in official if row["id"] in seen]:
-        raise TypelessError("unsealed session scored IDs are not in fixed manifest order")
-
-    snapshot_hash, rows = session["results_sha256"], session["rows"]
-    invalidated = None
-    for index, row in enumerate(rows):
-        expected = manifest[index]
-        classification = score.v2_attempt_class(row, plan["protocol"])
-        if expected["phase"] == "warmup" and classification["class"] not in ("warmup_success", "warmup_failure"):
-            raise TypelessError("unsealed warm-up row has an invalid classification")
-        if expected["phase"] == "scored" and classification["class"] not in ("success", "empty", "timeout", "invalid"):
-            raise TypelessError("unsealed scored row has an invalid classification")
-        if index == len(rows) - 1 and expected["phase"] == "scored" and classification["class"] == "success":
-            invalidated = row["id"]
-
-    recovery = {"status": "recovered" if rows else "abandoned",
-                "snapshot_sha256": snapshot_hash, "recovered_utc": utc_now(),
-                "invalidated_last_id": invalidated}
-    meta.update({"finished_utc": utc_now(), "exit_status": meta.get("exit_status", 130),
-                 "results_sha256": snapshot_hash, "recovery": recovery})
-    metadata_path = safe_file(root, f"v2/main/{run_id}/{lang}/session.json", required=True)
-    atomic_write(root, f"v2/main/{run_id}/{lang}/session.json", json_bytes(meta), replace=True)
-    print(f"recovered interrupted session {run_id}/{lang}: {recovery['status']}; "
-          f"snapshot {snapshot_hash or 'absent'}; invalidated {invalidated or 'none'}")
+def _formal_session_started(root: Path) -> bool:
+    for run in _child_directories(root, "v2/main"):
+        for lang in ("en", "zh"):
+            session = run / lang
+            if session.is_symlink():
+                raise TypelessError(f"unsafe session directory: {session}")
+            if session.exists():
+                _require_private_directory(session)
+                return True
+    return False
 
 
-def run_main(workdir: Path, *, resume: bool, confirm_pilot: bool,
-             recover_interrupted: bool = False) -> int:
+def run_main(workdir: Path, *, resume: bool, confirm_pilot: bool) -> int:
     root = private_directory(workdir)
-    if recover_interrupted and not (resume and confirm_pilot):
-        raise TypelessError("--recover-interrupted requires --resume and --confirm-pilot")
     with locked_workspace(root):
         plan, driver, sink = validate_plan(root)
         if not confirm_pilot:
             raise TypelessError("full run requires --confirm-pilot after manual review of a current PASS")
-        receipt_path = safe_file(root, "v2/pilot-validation.json", required=True)
-        validation = json.loads(receipt_path.read_text())
-        latest = _latest_pilot(root)
-        if (not validation.get("pass") or validation.get("plan_fingerprint") != plan["fingerprint"]
-                or latest is None or validation.get("run_id") != latest.name):
-            raise TypelessError("full run is blocked: latest pilot has no matching PASS")
-        for lang in ("en", "zh"):
-            result_path = safe_file(root, f"v2/pilot/{latest.name}/{lang}/results.jsonl", required=True)
-            if sha256(result_path) != validation.get("results_sha256", {}).get(lang):
-                raise TypelessError(f"{lang} pilot results changed after llmcheck; rerun pilot validation")
-        main_sessions = _load_sessions(root, "v2/main", plan["fingerprint"], allow_unsealed=True)
-        unsealed = [session for session in main_sessions if not session["sealed"]]
-        if unsealed:
-            if not recover_interrupted:
-                raise TypelessError("main session is unsealed; manually stop old processes, then use --resume --recover-interrupted")
-            if len(unsealed) != 1:
-                raise TypelessError("recovery requires exactly one unsealed main session")
-            _recover_interrupted_main(root, plan, unsealed[0])
-            main_sessions = _load_sessions(root, "v2/main", plan["fingerprint"])
-        elif recover_interrupted:
-            raise TypelessError("--recover-interrupted requested but there is no unsealed main session")
-
+        _validated_pilot(root, plan)
+        pilot_validation_sha256 = sha256(root / "v2/pilot-validation.json")
+        main_sessions = _load_sessions(root, "v2/main", plan["fingerprint"], protocol=plan["protocol"])
+        for session in main_sessions:
+            if (session["metadata"]
+                    and session["metadata"].get("pilot_validation_sha256") != pilot_validation_sha256):
+                raise TypelessError("pilot validation changed after the formal run started")
         official = read_jsonl(root / "v2/samples.jsonl")
         pilot_rows = read_jsonl(root / "v2/pilot-samples.jsonl")
         prior_runs = _child_directories(root, "v2/main")
@@ -1259,15 +1380,15 @@ def run_main(workdir: Path, *, resume: bool, confirm_pilot: bool,
             raise TypelessError("main results already exist; use --resume after manually resetting Typeless")
         if resume and not prior_runs:
             raise TypelessError("--resume requested but no previous main session exists")
-        existing = {lang: _session_attempts(main_sessions, lang) for lang in ("en", "zh")}
-        todo = {lang: [row for row in official if row["lang"] == lang
-                       and row["id"] not in _valid_product_ids(existing[lang], plan["protocol"])]
+
+        accepted_ids = {lang: _valid_product_ids(_session_attempts(main_sessions, lang), plan["protocol"])
+                        for lang in ("en", "zh")}
+        todo = {lang: [row for row in official if row["lang"] == lang and row["id"] not in accepted_ids[lang]]
                 for lang in ("en", "zh")}
         if not any(todo.values()):
             print("all official sample outcomes already recorded")
             return 0
 
-        ensure_dir(root, "v2/main")
         run_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ-") + str(uuid.uuid4())
         run = root / f"v2/main/{run_id}"
         run.mkdir(mode=0o700, parents=True, exist_ok=False)
@@ -1279,7 +1400,8 @@ def run_main(workdir: Path, *, resume: bool, confirm_pilot: bool,
             code, _, _ = execute_session(root, plan, driver, sink, category="main", session_parent=run,
                                          lang=lang, scored_rows=todo[lang], warmup_rows=warmups,
                                          settle_s=3, deadline_base_s=60, operator_confirm=True,
-                                         attempt_no=attempt_no)
+                                         attempt_no=attempt_no,
+                                         pilot_validation_sha256=pilot_validation_sha256)
             if code != 0:
                 return code
         return 0
@@ -1385,8 +1507,14 @@ def pack(workdir: Path) -> Path:
     root = private_directory(workdir)
     with locked_workspace(root):
         plan, _, _ = validate_plan(root)
+        pilot_validation, _ = _validated_pilot(root, plan)
+        pilot_validation_sha256 = sha256(root / "v2/pilot-validation.json")
         manifest = read_jsonl(root / "v2/samples.jsonl")
-        sessions = _load_sessions(root, "v2/main", plan["fingerprint"])
+        sessions = _load_sessions(root, "v2/main", plan["fingerprint"], protocol=plan["protocol"])
+        for session in sessions:
+            if (session["metadata"]
+                    and session["metadata"].get("pilot_validation_sha256") != pilot_validation_sha256):
+                raise TypelessError("pilot validation changed after the formal run started")
         all_rows = _session_attempts(sessions, "en") + _session_attempts(sessions, "zh")
         scored_rows = [row for row in all_rows if row.get("phase") == "scored"]
         report, classified = score.score_v2(manifest, scored_rows, protocol=plan["protocol"],
@@ -1402,6 +1530,13 @@ def pack(workdir: Path) -> Path:
         expected = {row["id"] for row in manifest}
         if set(effective) != expected:
             raise TypelessError(f"run is incomplete or has invalid IDs awaiting resume ({len(expected - set(effective))} missing)")
+
+        discarded = {lang: {} for lang in ("en", "zh")}
+        for session in sessions:
+            if session["disposition"] != "discarded":
+                continue
+            lang, reason = session["lang"], session["discard_reason"] or "unknown_exit"
+            discarded[lang][reason] = discarded[lang].get(reason, 0) + 1
 
         out = root / "v2/other-apps-part6-results.zip"
         if out.exists() or out.is_symlink():
@@ -1425,7 +1560,15 @@ def pack(workdir: Path) -> Path:
                            "runner_hashes": plan["source_hashes"], "driver_sha256": plan["driver_sha256"],
                            "sink_sha256": plan["sink_sha256"], "typeless": plan["typeless"],
                            "hardware": hardware, "config": plan["config"],
-                           "declarations": plan["declarations"]},
+                           "declarations": plan["declarations"],
+                           "pilot_validation": pilot_validation["summary"],
+                           "discarded_sessions": discarded,
+                           "measurement_limitations": [
+                               "Interrupted sessions are discarded and their samples are rerun. "
+                               "If interruption correlates with response time, this may introduce selection bias; "
+                               "discarding sessions does not eliminate that risk.",
+                               "The 15-second calibration is finite evidence and cannot rule out later edits.",
+                               "The Sink cannot identify output from an earlier request that arrives after a later key-down."]},
             "results.json": {"rows": result_rows, "report": report},
         }
         temporary = root / "v2" / f".other-apps-part6-{uuid.uuid4()}.tmp"
@@ -1461,7 +1604,6 @@ def _parse_args(argv=None):
     parser.add_argument("--lang", choices=("en", "zh"))
     parser.add_argument("--confirm-pilot", action="store_true")
     parser.add_argument("--resume", action="store_true")
-    parser.add_argument("--recover-interrupted", action="store_true")
     parser.add_argument("--account-plan", default="unknown", choices=("pro", "free", "unknown", "other"))
     parser.add_argument("--languages", default="unknown", choices=("en_zh", "en", "zh", "unknown", "other"))
     parser.add_argument("--typeless-input", default="unknown", choices=("system_default", "blackhole", "other", "unknown"))
@@ -1491,8 +1633,7 @@ def main(argv=None) -> int:
         if args.action == "llmcheck":
             return llmcheck(args.workdir)
         if args.action == "run":
-            return run_main(args.workdir, resume=args.resume, confirm_pilot=args.confirm_pilot,
-                            recover_interrupted=args.recover_interrupted)
+            return run_main(args.workdir, resume=args.resume, confirm_pilot=args.confirm_pilot)
         if args.action == "pack":
             pack(args.workdir)
             return 0

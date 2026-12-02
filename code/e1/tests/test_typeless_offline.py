@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import uuid
 from contextlib import redirect_stdout
 from unittest.mock import patch
 from zipfile import ZipFile
@@ -28,7 +29,7 @@ import typeless
 score = typeless.score
 aasr = typeless.aasr_sample
 PROTOCOL = {
-    "protocol_version": "typeless-v2.1",
+    "protocol_version": "typeless-v2.2",
     "stop_definition": "hold key-up; toggle final key-up",
     "pre_silence_s": 1.5, "post_silence_s": 0.5,
     "settle_s": 3, "deadline_base_s": 60,
@@ -46,10 +47,10 @@ def wav_fixture(seconds=0.1):
 
 def v2_row(ident, lang="en", *, phase="scored", status="complete", final_text="hello world",
            stop=10_000_000_000, last=11_000_000_000, focus_lost=False,
-           deadline_base_s=60, settle_s=3, **extra):
-    duration = 0.1
+           deadline_base_s=60, settle_s=3, duration_s=0.1, **extra):
+    duration = duration_s
     audio_start = stop - 2_400_000_000
-    deadline = stop + int((deadline_base_s + 0.1) * 1_000_000_000)
+    deadline = stop + int((deadline_base_s + duration) * 1_000_000_000)
     if status == "complete":
         first = min(last, stop + 500_000_000)
         observe = max(last, stop) + int(settle_s * 1_000_000_000)
@@ -69,8 +70,9 @@ def v2_row(ident, lang="en", *, phase="scored", status="complete", final_text="h
         "id": ident, "lang": lang, "phase": phase, "status": status, "final_text": final_text,
         "driver_fault": False, "operator_abort": False, "dry_run": False,
         "t_clear": stop - 3_000_000_000, "t_keydown": stop - 2_500_000_000,
-        "t_audio_start": audio_start, "t_content_end_est": audio_start + 1_600_000_000,
-        "t_audio_end": audio_start + 2_100_000_000, "t_stop": stop,
+        "t_audio_start": audio_start,
+        "t_content_end_est": audio_start + int((1.5 + duration) * 1_000_000_000),
+        "t_audio_end": audio_start + int((2 + duration) * 1_000_000_000), "t_stop": stop,
         "t_end_keydown": stop - 20_000_000, "t_first": first, "t_last": last,
         "observe_end": observe, "deadline": deadline, "settled": settled,
         "n_changes": len(events), "n_changes_before_stop": sum(event["t"] < stop for event in events),
@@ -80,6 +82,102 @@ def v2_row(ident, lang="en", *, phase="scored", status="complete", final_text="h
         "focus_lost": focus_lost, "route_lost": False, "late_write": False, "late_mutation": False,
         "changes_before_keydown": False, "event_timing": events, **extra,
     }
+
+
+def fixture_sample(root, ident, lang, source_record_id, *, phase=None, duration=0.1, reference="hello world"):
+    audio_dir = root / "audio/data/audio"
+    audio_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    for directory in (root / "audio", root / "audio/data", audio_dir):
+        os.chmod(directory, 0o700)
+    audio = audio_dir / f"{ident}.wav"
+    if not audio.exists():
+        audio.write_bytes(wav_fixture(duration))
+        os.chmod(audio, 0o600)
+    row = {"id": ident, "lang": lang, "source_record_id": source_record_id,
+           "wav": f"../audio/data/audio/{ident}.wav", "reference": reference, "duration_s": duration}
+    if phase is not None:
+        row["pilot_phase"] = phase
+    return row
+
+
+def fixture_pilot_plan(root):
+    (root / "v2").mkdir(mode=0o700, exist_ok=True)
+    os.chmod(root / "v2", 0o700)
+    rows = [fixture_sample(root, f"{lang}-{phase[0]}{index}", lang,
+                           f"fixture:{lang}:{phase}:{index}", phase=phase)
+            for lang in ("en", "zh")
+            for phase, count in (("warmup", 3), ("scored", 5))
+            for index in range(count)]
+    typeless.write_jsonl(root, "v2/pilot-samples.jsonl", rows)
+    return rows
+
+
+def fixture_calibration(row):
+    length = len(row["final_text"].encode("utf-8"))
+    row["calibration"] = {
+        str(window): {"same_as_15s": True, "short_text_length": length,
+                      "short_observe_end": max(row["t_last"], row["t_stop"]) + window * 1_000_000_000,
+                      "last_mutation_after_short_ms": None,
+                      "final_last_mutation_ms": (row["t_last"] - row["t_stop"]) / 1e6}
+        for window in (3, 5, 10)}
+    return row
+
+
+def fixture_valid_pilot(root, run_id="pilot-run", *, calibration_mismatch=None):
+    pilot = fixture_pilot_plan(root)
+    parent = root / f"v2/pilot/{run_id}"
+    parent.mkdir(mode=0o700, parents=True)
+    os.chmod(root / "v2/pilot", 0o700)
+    for lang in ("en", "zh"):
+        warmups = [row for row in pilot if row["lang"] == lang and row["pilot_phase"] == "warmup"]
+        scored = [row for row in pilot if row["lang"] == lang and row["pilot_phase"] == "scored"]
+        session_dir = parent / lang
+        expected, _ = typeless.phase_manifest(scored, warmups, root, session_dir)
+        results = [v2_row(row["id"], lang=lang, phase=row["phase"], settle_s=15,
+                          duration_s=row["duration_s"],
+                          final_text="试点私密中文文本" if lang == "zh" else "PILOT_PRIVATE_EN_TEXT")
+                   for row in expected]
+        results = [fixture_calibration(row) if row["phase"] == "scored" else row for row in results]
+        if calibration_mismatch and lang == "en":
+            calibration = next(row for row in results if row["phase"] == "scored")["calibration"]["3"]
+            calibration[calibration_mismatch] += (1_000_000_000 if calibration_mismatch == "short_observe_end" else 1)
+        write_session_fixture(root, "pilot", run_id, lang, expected, results, 0)
+    return pilot
+
+
+def write_session_fixture(root, category, run_id, lang, manifest, rows, exit_status,
+                          *, include_receipt=True, sealed=True, malformed_results=False,
+                          wrong_results_hash=False):
+    session_dir = root / f"v2/{category}/{run_id}/{lang}"
+    session_dir.mkdir(parents=True, mode=0o700)
+    for directory in (root, root / "v2", root / f"v2/{category}", session_dir.parent, session_dir):
+        os.chmod(directory, 0o700)
+    session_id = str(uuid.uuid4())
+    prepared_rows = []
+    for row, item in zip(rows, manifest):
+        prepared = dict(row)
+        prepared.update({"session_id": session_id, "run_id": run_id, "attempt": 1,
+                         "lang": lang, "phase": item["phase"],
+                         "source_record_id": item["source_record_id"]})
+        prepared_rows.append(prepared)
+    typeless.write_jsonl(root, f"v2/{category}/{run_id}/{lang}/manifest.jsonl", manifest)
+    results_path = session_dir / "results.jsonl"
+    if malformed_results:
+        typeless.atomic_write(root, f"v2/{category}/{run_id}/{lang}/results.jsonl", b"{not json\n")
+    else:
+        typeless.write_jsonl(root, f"v2/{category}/{run_id}/{lang}/results.jsonl", prepared_rows)
+    if include_receipt:
+        metadata = {"session_id": session_id, "run_id": run_id, "attempt": 1, "phase": category,
+                    "plan_fingerprint": "fixture", "language": lang, "started_utc": "fixture",
+                    "manifest_sha256": typeless.sha256(session_dir / "manifest.jsonl"),
+                    "warmup_count": sum(row["phase"] == "warmup" for row in manifest),
+                    "scored_count": sum(row["phase"] == "scored" for row in manifest)}
+        if sealed:
+            metadata.update({"finished_utc": "fixture", "exit_status": exit_status,
+                             "results_sha256": "0" * 64 if wrong_results_hash else typeless.sha256(results_path)})
+        typeless.atomic_write(root, f"v2/{category}/{run_id}/{lang}/session.json",
+                              typeless.json_bytes(metadata))
+    return session_dir
 
 
 class LegacyScoringTests(unittest.TestCase):
@@ -336,8 +434,8 @@ class RunnerPolicyTests(unittest.TestCase):
                  patch.object(aasr.urllib.request, "build_opener", side_effect=AssertionError("network forbidden")):
                 plan = typeless.prepare(root, None, None, {})
             preflight.assert_called_once()
-            self.assertEqual(plan["schema_version"], 4)
-            self.assertEqual(plan["protocol"]["protocol_version"], "typeless-v2.1")
+            self.assertEqual(plan["schema_version"], 5)
+            self.assertEqual(plan["protocol"]["protocol_version"], "typeless-v2.2")
             self.assertNotIn("audio_preflight", plan)
             self.assertEqual(len(typeless.read_jsonl(root / "v2/samples.jsonl")), 150)
             pilot = typeless.read_jsonl(root / "v2/pilot-samples.jsonl")
@@ -373,19 +471,21 @@ class RunnerPolicyTests(unittest.TestCase):
             root = Path(temp).resolve() / "work"
             root.mkdir(mode=0o700)
             (root / "v2").mkdir(mode=0o700)
-            pilot_rows = [{"id": f"{lang}-{phase}-{index}", "lang": lang,
-                           "pilot_phase": phase, "source_record_id": f"{lang}-{phase}-{index}",
-                           "duration_s": 0.1, "reference": "hello world"}
-                          for lang in ("en", "zh")
-                          for phase, count in (("warmup", 3), ("scored", 5))
-                          for index in range(count)]
-            typeless.write_jsonl(root, "v2/pilot-samples.jsonl", pilot_rows)
+            pilot_rows = fixture_pilot_plan(root)
+            partial = write_session_fixture(
+                root, "pilot", "20260101T000000Z-interrupted", "en",
+                [{"id": "en-w0", "lang": "en", "phase": "warmup", "source_record_id": "fixture:en:warmup:0"}],
+                [v2_row("en-w0", phase="warmup")], 3, malformed_results=True)
+            partial_results = (partial / "results.jsonl").read_bytes()
             plan = {"fingerprint": "fixture", "protocol": PROTOCOL}
             with patch.object(typeless, "validate_plan", return_value=(plan, Path("d"), Path("s"))), \
                  patch.object(typeless, "execute_session", return_value=(2, root, [])) as execute:
                 self.assertEqual(typeless.pilot(root), 2)
             execute.assert_called_once()
             self.assertEqual(execute.call_args.kwargs["lang"], "en")
+            self.assertEqual(len(execute.call_args.kwargs["warmup_rows"]), 3)
+            self.assertEqual(len(execute.call_args.kwargs["scored_rows"]), 5)
+            self.assertEqual((partial / "results.jsonl").read_bytes(), partial_results)
 
     def test_completed_resume_does_not_create_an_empty_run(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -411,7 +511,7 @@ class RunnerPolicyTests(unittest.TestCase):
             plan = {"fingerprint": "fixture", "protocol": PROTOCOL}
             attempts = {lang: [v2_row(f"{lang}-one", lang=lang)] for lang in ("en", "zh")}
             with patch.object(typeless, "validate_plan", return_value=(plan, Path("d"), Path("s"))), \
-                 patch.object(typeless, "_latest_pilot", return_value=root / "v2/pilot/latest"), \
+                 patch.object(typeless, "_validated_pilot", return_value=({}, {})), \
                  patch.object(typeless, "_load_sessions", return_value=[]), \
                  patch.object(typeless, "_session_attempts", side_effect=lambda _sessions, lang: attempts[lang]), \
                  patch.object(typeless, "execute_session") as execute:
@@ -448,8 +548,8 @@ class RunnerPolicyTests(unittest.TestCase):
         self.assertEqual(typeless._valid_product_ids(rows, PROTOCOL), {"success", "empty", "timeout"})
 
 
-class SmokeAndRecoveryTests(unittest.TestCase):
-    def test_smoke_requires_one_successful_expected_scored_id(self):
+class SmokeAndSessionPolicyTests(unittest.TestCase):
+    def test_smoke_rejects_zero_extra_and_wrong_rows_and_accepts_one_valid_row(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp).resolve() / "work"
             root.mkdir(mode=0o700)
@@ -466,91 +566,235 @@ class SmokeAndRecoveryTests(unittest.TestCase):
             typeless.write_jsonl(root, "v2/pilot-samples.jsonl", pilot_rows)
             plan = {"protocol": PROTOCOL}
             expected = "en-s0"
+            responses = [
+                (0, root, [v2_row(expected, deadline_base_s=15, duration_s=0.2)]),
+                (0, root, []),
+                (0, root, [v2_row(expected, deadline_base_s=15, duration_s=0.2),
+                           v2_row(expected, deadline_base_s=15, duration_s=0.2)]),
+                (0, root, [v2_row("unexpected", deadline_base_s=15, duration_s=0.2)]),
+            ]
             with patch.object(typeless, "validate_plan", return_value=(plan, Path("driver"), Path("sink"))), \
-                 patch.object(typeless, "execute_session", return_value=(
-                     0, root, [v2_row(expected, deadline_base_s=15)])) as execute:
+                 patch.object(typeless, "execute_session", side_effect=responses) as execute:
                 output = io.StringIO()
                 with redirect_stdout(output):
                     self.assertEqual(typeless.smoke(root, "en"), 0)
-                    execute.return_value = (0, root, [v2_row("unexpected", deadline_base_s=15)])
                     self.assertEqual(typeless.smoke(root, "en"), 1)
-            self.assertEqual(execute.call_count, 2)
+                    self.assertEqual(typeless.smoke(root, "en"), 1)
+                    self.assertEqual(typeless.smoke(root, "en"), 1)
+            self.assertEqual(execute.call_count, 4)
             self.assertIn("status=complete", output.getvalue())
             self.assertIn("late_write=False", output.getvalue())
             self.assertIn("first_wait_ms=500.0", output.getvalue())
             self.assertIn("final_wait_ms=1000.0", output.getvalue())
             self.assertEqual(execute.call_args.kwargs["scored_rows"][0]["id"], expected)
 
-    def test_interrupted_prefix_recovery_invalidates_only_last_provisional_success(self):
+    def test_normal_and_exit4_outcomes_are_accepted_but_failed_warmup_is_discarded(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp).resolve()
-            (root / "v2/main/run/en").mkdir(parents=True, mode=0o700)
-            (root / "v2").mkdir(exist_ok=True, mode=0o700)
-            audio = root / "audio/data/audio"
-            audio.mkdir(parents=True)
-            pilot_rows, official = [], []
-            for lang in ("en", "zh"):
-                for index in range(3):
-                    ident = f"{lang}-w{index}"
-                    pilot_rows.append({"id": ident, "source_record_id": ident, "lang": lang,
-                                       "pilot_phase": "warmup", "reference": "hello", "duration_s": 0.1,
-                                       "wav": f"../audio/data/audio/{ident}.wav"})
-                for index in range(5):
-                    ident = f"{lang}-p{index}"
-                    pilot_rows.append({"id": ident, "source_record_id": ident, "lang": lang,
-                                       "pilot_phase": "scored", "reference": "hello", "duration_s": 0.1,
-                                       "wav": f"../audio/data/audio/{ident}.wav"})
-            official = [{"id": "official-en", "source_record_id": "src-official-en", "lang": "en",
-                         "reference": "hello world", "duration_s": 0.1,
-                         "wav": "../audio/data/audio/official-en.wav"}]
-            for row in pilot_rows + official:
-                (audio / f"{row['id']}.wav").write_bytes(wav_fixture())
-            run_dir = root / "v2/main/run/en"
-            for directory in (root / "v2", root / "v2/main", root / "v2/main/run", run_dir,
-                              root / "audio", root / "audio/data", audio):
-                os.chmod(directory, 0o700)
-            manifest, _ = typeless.phase_manifest(official, pilot_rows[:3], root, run_dir)
-            typeless.write_jsonl(root, "v2/main/run/en/manifest.jsonl", manifest)
-            plan = {"fingerprint": "plan-fp", "protocol": PROTOCOL}
-            typeless.atomic_write(root, "v2/plan.json", typeless.json_bytes({"fingerprint": "plan-fp"}))
+            pilot_rows = fixture_pilot_plan(root)
+            warmups = [row for row in pilot_rows if row["lang"] == "en" and row["pilot_phase"] == "warmup"]
+            official = [fixture_sample(root, ident, "en", f"src-{ident}")
+                        for ident in ("normal-success", "accepted-success", "accepted-timeout",
+                                      "not-attempted", "discarded-success")]
             typeless.write_jsonl(root, "v2/samples.jsonl", official)
-            typeless.write_jsonl(root, "v2/pilot-samples.jsonl", pilot_rows)
-            session_id = "00000000-0000-4000-8000-000000000001"
-            rows = []
-            for item in manifest:
-                row = v2_row(item["id"], phase=item["phase"])
-                row.update({"source_record_id": item["source_record_id"], "run_id": "run",
-                            "session_id": session_id, "attempt": 1})
-                rows.append(row)
-            typeless.write_jsonl(root, "v2/main/run/en/results.jsonl", rows)
-            meta = {"session_id": session_id, "run_id": "run", "attempt": 1, "phase": "main",
-                    "plan_fingerprint": "plan-fp", "language": "en", "started_utc": "fixture",
-                    "manifest_sha256": typeless.sha256(run_dir / "manifest.jsonl"),
-                    "warmup_count": 3, "scored_count": 1}
-            typeless.atomic_write(root, "v2/main/run/en/session.json", typeless.json_bytes(meta))
-            session = typeless._load_sessions(root, "v2/main", "plan-fp", allow_unsealed=True)[0]
-            typeless._recover_interrupted_main(root, plan, session)
-            recovered = json.loads((run_dir / "session.json").read_text())
-            self.assertEqual(recovered["recovery"]["status"], "recovered")
-            self.assertEqual(recovered["recovery"]["invalidated_last_id"], "official-en")
-            sessions = typeless._load_sessions(root, "v2/main", "plan-fp")
-            self.assertEqual(typeless._valid_product_ids(typeless._session_attempts(sessions, "en"), PROTOCOL), set())
-            self.assertEqual(typeless.sha256(run_dir / "results.jsonl"), recovered["recovery"]["snapshot_sha256"])
 
-    def test_pack_zip_keeps_valid_output_and_drops_synthetic_private_fields(self):
+            def session_manifest(run_id, ids):
+                scored = [row for row in official if row["id"] in ids]
+                return typeless.phase_manifest(scored, warmups, root, root / f"v2/main/{run_id}/en")[0]
+
+            success_row = v2_row("normal-success")
+            warm_rows = [v2_row(row["id"], phase="warmup") for row in warmups]
+            write_session_fixture(root, "main", "normal", "en",
+                                  session_manifest("normal", ["normal-success"]),
+                                  warm_rows + [success_row], 0)
+            failure_manifest = session_manifest("product-failure", ["accepted-success", "accepted-timeout"])
+            write_session_fixture(root, "main", "product-failure", "en", failure_manifest,
+                                  warm_rows + [v2_row("accepted-success"),
+                                               v2_row("accepted-timeout", status="timeout", final_text="partial")], 4)
+            warm_failure = v2_row(warmups[1]["id"], lang="en", phase="warmup", status="empty", final_text="")
+            write_session_fixture(root, "main", "warmup-failure", "en",
+                                  session_manifest("warmup-failure", ["not-attempted"]),
+                                  [warm_rows[0], warm_failure], 4)
+            sessions = typeless._load_sessions(root, "v2/main", "fixture")
+            warm_discard = next(session for session in sessions if session["run_id"] == "warmup-failure")
+            self.assertEqual((warm_discard["disposition"], warm_discard["discard_reason"], warm_discard["rows"]),
+                             ("discarded", "warmup_failure", []))
+            accepted = typeless._session_attempts(sessions, "en")
+            accepted_ids = typeless._valid_product_ids(accepted, PROTOCOL)
+            self.assertEqual(accepted_ids, {"normal-success", "accepted-success", "accepted-timeout"})
+            official_ids = {row["id"] for row in official}
+            self.assertEqual(official_ids - accepted_ids, {"not-attempted", "discarded-success"})
+
+    def test_abnormal_exit_and_missing_receipts_discard_without_parsing_partial_rows(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            expected_reasons = {1: "startup_failure", 2: "driver_fault", 3: "interference",
+                                130: "interrupted", -9: "interrupted", 77: "unknown_exit"}
+            for index, (code, reason) in enumerate(expected_reasons.items()):
+                item = {"id": f"partial-{index}", "lang": "en", "phase": "scored",
+                        "source_record_id": f"src-{index}"}
+                session_dir = write_session_fixture(root, "main", f"abnormal-{index}", "en", [item],
+                                                    [v2_row(item["id"])], code, malformed_results=True,
+                                                    wrong_results_hash=True)
+                result_path = session_dir / "results.jsonl"
+                before = result_path.read_bytes()
+                sessions = typeless._load_sessions(root, "v2/main", "fixture")
+                session = next(row for row in sessions if row["run_id"] == f"abnormal-{index}")
+                self.assertEqual((session["disposition"], session["discard_reason"], session["rows"]),
+                                 ("discarded", reason, []))
+                self.assertEqual(result_path.read_bytes(), before)
+
+            item = {"id": "unsealed", "lang": "en", "phase": "scored", "source_record_id": "src-unsealed"}
+            unsealed = write_session_fixture(root, "main", "unsealed", "en", [item], [v2_row("unsealed")],
+                                             3, sealed=False, malformed_results=True)
+            missing = write_session_fixture(root, "main", "missing-receipt", "zh",
+                                            [{"id": "orphan", "lang": "zh", "phase": "scored",
+                                              "source_record_id": "src-orphan"}],
+                                            [v2_row("orphan", lang="zh")], 3,
+                                            include_receipt=False, malformed_results=True)
+            sessions = typeless._load_sessions(root, "v2/main", "fixture")
+            by_run = {row["run_id"]: row for row in sessions}
+            self.assertEqual((by_run["unsealed"]["discard_reason"], by_run["unsealed"]["rows"]),
+                             ("interrupted", []))
+            self.assertEqual((by_run["missing-receipt"]["discard_reason"],
+                              by_run["missing-receipt"]["rows"]), ("startup_failure", []))
+            self.assertTrue((unsealed / "results.jsonl").exists())
+            self.assertTrue((missing / "results.jsonl").exists())
+
+    def test_accepted_receipts_with_bad_hash_or_row_order_fail_closed(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            pilot_rows = fixture_pilot_plan(root)
+            warmups = [row for row in pilot_rows if row["lang"] == "en" and row["pilot_phase"] == "warmup"]
+            item = fixture_sample(root, "expected", "en", "src-expected")
+            typeless.write_jsonl(root, "v2/samples.jsonl", [item])
+            manifest = typeless.phase_manifest([item], warmups, root, root / "v2/main/bad-hash/en")[0]
+            rows = [v2_row(row["id"], phase="warmup") for row in warmups] + [v2_row("expected")]
+            write_session_fixture(root, "main", "bad-hash", "en", manifest, rows, 0, wrong_results_hash=True)
+            with self.assertRaisesRegex(typeless.TypelessError, "results changed"):
+                typeless._load_sessions(root, "v2/main", "fixture")
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            pilot_rows = fixture_pilot_plan(root)
+            warmups = [row for row in pilot_rows if row["lang"] == "en" and row["pilot_phase"] == "warmup"]
+            item = fixture_sample(root, "expected", "en", "src-expected")
+            typeless.write_jsonl(root, "v2/samples.jsonl", [item])
+            manifest = typeless.phase_manifest([item], warmups, root, root / "v2/main/bad-order/en")[0]
+            rows = [v2_row(row["id"], phase="warmup") for row in warmups] + [v2_row("wrong-id")]
+            write_session_fixture(root, "main", "bad-order", "en", manifest, rows, 0)
+            with self.assertRaisesRegex(typeless.TypelessError, "provenance"):
+                typeless._load_sessions(root, "v2/main", "fixture")
+
+    def test_completed_receipts_without_hash_or_results_fail_closed(self):
+        for failure in ("missing_hash", "missing_results"):
+            with self.subTest(failure=failure), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp).resolve()
+                pilot_rows = fixture_pilot_plan(root)
+                warmups = [row for row in pilot_rows if row["lang"] == "en" and row["pilot_phase"] == "warmup"]
+                item = fixture_sample(root, "expected", "en", "src-expected")
+                typeless.write_jsonl(root, "v2/samples.jsonl", [item])
+                manifest = typeless.phase_manifest([item], warmups, root, root / "v2/main/complete/en")[0]
+                results = [v2_row(row["id"], phase="warmup") for row in warmups] + [v2_row("expected")]
+                session = write_session_fixture(root, "main", "complete", "en", manifest, results, 0)
+                if failure == "missing_hash":
+                    receipt_path = session / "session.json"
+                    receipt = json.loads(receipt_path.read_text())
+                    del receipt["results_sha256"]
+                    typeless.atomic_write(root, "v2/main/complete/en/session.json",
+                                          typeless.json_bytes(receipt), replace=True)
+                    message = "completed session receipt has no results hash"
+                else:
+                    (session / "results.jsonl").unlink()
+                    message = "accepted session results are missing"
+                with self.assertRaisesRegex(typeless.TypelessError, message):
+                    typeless._load_sessions(root, "v2/main", "fixture")
+
+    def test_resume_replays_discarded_ids_but_keeps_accepted_timeout(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp).resolve() / "work"
-            (root / "v2").mkdir(parents=True, mode=0o700)
+            root.mkdir(mode=0o700)
+            (root / "v2").mkdir(mode=0o700)
+            receipt = {"fixture": True}
+            typeless.atomic_write(root, "v2/pilot-validation.json", typeless.json_bytes(receipt))
+            pilot_hash = typeless.sha256(root / "v2/pilot-validation.json")
+            pilot_rows = fixture_pilot_plan(root)
+            official = [fixture_sample(root, ident, "en", f"src-{ident}")
+                        for ident in ("accepted-timeout", "discarded-success", "new-sample")]
+            typeless.write_jsonl(root, "v2/samples.jsonl", official)
+            warmups = [row for row in pilot_rows if row["lang"] == "en" and row["pilot_phase"] == "warmup"]
+            accepted_item = official[0]
+            accepted_manifest = typeless.phase_manifest([accepted_item], warmups, root,
+                                                        root / "v2/main/accepted-run/en")[0]
+            accepted_results = [v2_row(row["id"], phase="warmup") for row in warmups]
+            accepted_results.append(v2_row("accepted-timeout", status="timeout", final_text="partial"))
+            write_session_fixture(root, "main", "accepted-run", "en", accepted_manifest,
+                                  accepted_results, 4)
+            discarded_item = {**official[1], "phase": "scored"}
+            write_session_fixture(root, "main", "discarded-run", "en", [discarded_item],
+                                  [v2_row("discarded-success")], 3, malformed_results=True)
+            for session in typeless._load_sessions(root, "v2/main", "fixture"):
+                if session["metadata"]:
+                    session["metadata"]["pilot_validation_sha256"] = pilot_hash
+                    typeless.atomic_write(root,
+                        f"v2/main/{session['run_id']}/en/session.json", typeless.json_bytes(session["metadata"]),
+                        replace=True)
+            plan = {"fingerprint": "fixture", "protocol": PROTOCOL}
+            captured = []
+            with patch.object(typeless, "validate_plan", return_value=(plan, Path("driver"), Path("sink"))), \
+                 patch.object(typeless, "_validated_pilot", return_value=({}, {})), \
+                 patch.object(typeless, "execute_session", side_effect=lambda *args, **kwargs:
+                              (captured.append(kwargs) or (0, root, []))):
+                self.assertEqual(typeless.run_main(root, resume=True, confirm_pilot=True), 0)
+            self.assertEqual([row["id"] for row in captured[0]["scored_rows"]],
+                             ["discarded-success", "new-sample"])
+            self.assertEqual(captured[0]["pilot_validation_sha256"], pilot_hash)
+
+    def test_llmcheck_receipt_summarizes_real_bilingual_rows_and_rejects_calibration_mismatch(self):
+        for mismatch in (None, "short_text_length", "short_observe_end"):
+            with self.subTest(calibration_mismatch=mismatch), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp).resolve() / "work"
+                root.mkdir(mode=0o700)
+                fixture_valid_pilot(root, calibration_mismatch=mismatch)
+                plan = {"fingerprint": "fixture", "protocol": PROTOCOL}
+                output = io.StringIO()
+                with patch.object(typeless, "validate_plan", return_value=(plan, Path("d"), Path("s"))), \
+                     redirect_stdout(output):
+                    result = typeless.llmcheck(root)
+                receipt = json.loads((root / "v2/pilot-validation.json").read_text())
+                self.assertEqual(result, 1 if mismatch else 0)
+                self.assertEqual(receipt["pass"], not mismatch)
+                self.assertEqual(receipt["run_id"], "pilot-run")
+                self.assertEqual(receipt["plan_fingerprint"], "fixture")
+                self.assertEqual(receipt["summary"]["results_sha256"], receipt["results_sha256"])
+                self.assertEqual(set(receipt["results_sha256"]), {"en", "zh"})
+                self.assertEqual(receipt["summary"]["counts_by_language"], {
+                    "en": {"warmups": 3, "scored": 5}, "zh": {"warmups": 3, "scored": 5}})
+                self.assertEqual(receipt["summary"]["settle_windows_s"], [3, 5, 10, 15])
+                self.assertEqual(receipt["summary"]["scored_rows_with_late_mutation_or_calibration_mismatch"],
+                                 1 if mismatch else 0)
+                if mismatch:
+                    self.assertIn("pilot_calibration_mismatch: sample=en-s0 window=3s", output.getvalue())
+                    self.assertIn("recorded_final_last_mutation_ms=1000.0", output.getvalue())
+                else:
+                    formal_session = root / "v2/main/formal-run/en"
+                    formal_session.mkdir(parents=True, mode=0o700)
+                    for directory in (root / "v2/main", root / "v2/main/formal-run", formal_session):
+                        os.chmod(directory, 0o700)
+                    before = (root / "v2/pilot-validation.json").read_bytes()
+                    with patch.object(typeless, "validate_plan", return_value=(
+                            plan, Path("d"), Path("s"))):
+                        self.assertEqual(typeless.llmcheck(root), 0)
+                    self.assertEqual((root / "v2/pilot-validation.json").read_bytes(), before)
+
+    def test_pack_exports_only_matching_pilot_receipt_and_aggregate_discards(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve() / "work"
+            root.mkdir(mode=0o700)
+            fixture_valid_pilot(root)
             os.chmod(root, 0o700)
             manifest = [{"id": "one", "source_record_id": "src-one", "lang": "en", "reference": "hello world"},
                         {"id": "two", "source_record_id": "src-two", "lang": "zh", "reference": "你好"}]
             typeless.write_jsonl(root, "v2/samples.jsonl", manifest)
-            good = [v2_row("one", final_text="hello world"), v2_row("two", lang="zh", final_text="你好")]
-            bad = dict(v2_row("one", final_text="PRIVATE_CONTAMINATED_TEXT"), driver_fault=True,
-                       driver_fault_reason="/Users/private/secret.log", argv=["--token", "SECRET"],
-                       raw_snapshot="RAW_SINK_SECRET")
-            bad["event_timing"] = [{"event": "text", "t": 10, "seq": 0, "text": "RAW_EVENT_SECRET"}]
-            rows = {"en": [bad, good[0]], "zh": [good[1]]}
             plan = {"fingerprint": "fixture", "protocol": PROTOCOL,
                     "dataset": {"name": "fixture", "revision": "pinned"},
                     "sample_sha256": "a" * 64, "metadata_sha256": "b" * 64,
@@ -559,8 +803,30 @@ class SmokeAndRecoveryTests(unittest.TestCase):
                     "sink_sha256": "0" * 64, "typeless": {"version": "fixture"},
                     "hardware": {"hardware_model": "fixture"},
                     "config": typeless.validate_user_config(None, None, None), "declarations": {}}
+            with patch.object(typeless, "validate_plan", return_value=(plan, Path("d"), Path("s"))):
+                self.assertEqual(typeless.llmcheck(root), 0)
+            pilot_validation = json.loads((root / "v2/pilot-validation.json").read_text())
+            pilot_sha = typeless.sha256(root / "v2/pilot-validation.json")
+            discarded_text = "DISCARDED_PRIVATE_TEXT"
+            discarded_item = {"id": "discarded", "lang": "en", "phase": "scored",
+                              "source_record_id": "src-discarded"}
+            session_dir = write_session_fixture(root, "main", "discarded-en", "en", [discarded_item],
+                                                [v2_row("discarded", final_text=discarded_text)], 130)
+            metadata = json.loads((session_dir / "session.json").read_text())
+            metadata["pilot_validation_sha256"] = pilot_sha
+            typeless.atomic_write(root, "v2/main/discarded-en/en/session.json", typeless.json_bytes(metadata),
+                                  replace=True)
+            missing_item = {"id": "missing", "lang": "zh", "phase": "scored", "source_record_id": "src-missing"}
+            write_session_fixture(root, "main", "discarded-zh", "zh", [missing_item],
+                                  [v2_row("missing", lang="zh", final_text=discarded_text)], 3,
+                                  include_receipt=False)
+            good = [v2_row("one", final_text="hello world"), v2_row("two", lang="zh", final_text="你好")]
+            bad = dict(v2_row("one", final_text="PRIVATE_CONTAMINATED_TEXT"), driver_fault=True,
+                       driver_fault_reason="/Users/private/secret.log", argv=["--token", "SECRET"],
+                       raw_snapshot="RAW_SINK_SECRET")
+            bad["event_timing"] = [{"event": "text", "t": 10, "seq": 0, "text": "RAW_EVENT_SECRET"}]
+            rows = {"en": [bad, good[0]], "zh": [good[1]]}
             with patch.object(typeless, "validate_plan", return_value=(plan, Path("d"), Path("s"))), \
-                 patch.object(typeless, "_load_sessions", return_value=[]), \
                  patch.object(typeless, "_session_attempts", side_effect=lambda _sessions, lang: rows[lang]):
                 output = typeless.pack(root)
             with ZipFile(output) as archive:
@@ -568,11 +834,35 @@ class SmokeAndRecoveryTests(unittest.TestCase):
                 payload = "".join(archive.read(name).decode() for name in archive.namelist())
                 self.assertIn("hello world", payload)
                 for secret in ("PRIVATE_CONTAMINATED_TEXT", "/Users/private/secret.log", "SECRET",
-                               "RAW_SINK_SECRET", "RAW_EVENT_SECRET"):
+                               "RAW_SINK_SECRET", "RAW_EVENT_SECRET", "PILOT_PRIVATE_EN_TEXT",
+                               "试点私密中文文本"):
                     self.assertNotIn(secret, payload)
                 results = json.loads(archive.read("results.json"))
                 self.assertEqual(results["rows"][0]["outcome"]["final_text"], "hello world")
                 self.assertIn("driver_fault", results["rows"][0]["invalid_attempts"][0]["invalid_reasons"])
+                about = json.loads(archive.read("about.json"))
+                self.assertEqual(about["pilot_validation"], pilot_validation["summary"])
+                self.assertEqual(about["discarded_sessions"], {
+                    "en": {"interrupted": 1}, "zh": {"startup_failure": 1}})
+                self.assertNotIn(discarded_text, payload)
+
+    def test_pack_rejects_stale_pilot_receipt(self):
+        receipts = [
+            {"pass": True, "plan_fingerprint": "fixture", "run_id": "20260101T000000Z-old"},
+            {"pass": False, "plan_fingerprint": "fixture", "run_id": "20260102T000000Z-latest"},
+        ]
+        for receipt in receipts:
+            with self.subTest(receipt=receipt), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp).resolve() / "work"
+                (root / "v2/pilot/20260102T000000Z-latest").mkdir(parents=True, mode=0o700)
+                os.chmod(root, 0o700)
+                os.chmod(root / "v2", 0o700)
+                os.chmod(root / "v2/pilot", 0o700)
+                typeless.atomic_write(root, "v2/pilot-validation.json", typeless.json_bytes(receipt))
+                with patch.object(typeless, "validate_plan", return_value=(
+                        {"fingerprint": "fixture"}, Path("d"), Path("s"))):
+                    with self.assertRaisesRegex(typeless.TypelessError, "latest pilot has no matching PASS"):
+                        typeless.pack(root)
 
 
 class SinkIPCTests(unittest.TestCase):
@@ -619,6 +909,7 @@ class SinkIPCTests(unittest.TestCase):
                     self.assertTrue(send("type no-keys-sent").startswith("err command disabled"))
                     self.assertTrue(send("text").startswith("err command disabled"))
                     self.assertEqual(send("quit"), "ok")
+                    stream.close()
                 self.assertEqual(proc.wait(timeout=5), 0)
                 self.assertIn('"event":"start"', log.read_text())
             finally:
