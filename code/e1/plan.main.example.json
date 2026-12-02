@@ -1,0 +1,32 @@
+{
+ "driver": "/Users/YOU/code/voxt-naacl2027-demo/code/e1/build/e1-driver",
+ "sink_app": "/Users/YOU/code/voxt-naacl2027-demo/code/e1/build/E1Sink.app",
+ "manifest": "/Users/YOU/code/voxt-e1-work/manifest-aasr.jsonl",
+ "settle_s": 3,
+ "systems": {
+  "voxt": {
+   "app": "/Applications/Voxt.app", "family": "2x", "db": "/Users/YOU/Library/Application Support/VoxtNew/voxtnew.db", "asr": "asr.accurate", "enhance": false,
+   "key": "right_option", "trigger": "toggle", "presses": 1
+  },
+  "voxt-llm": {
+   "app": "/Applications/Voxt.app", "family": "2x", "db": "/Users/YOU/Library/Application Support/VoxtNew/voxtnew.db", "asr": "asr.accurate", "enhance": true,
+   "key": "right_option", "trigger": "toggle", "presses": 1
+  },
+  "voiceink": {
+   "app": "/Applications/VoiceInk.app", "family": "other", "key": "right_option", "trigger": "toggle", "presses": 1
+  },
+  "wispr-flow": {
+   "app": "/Applications/Wispr Flow.app", "family": "other", "key": "right_option", "trigger": "hold"
+  }
+ },
+ "cells": [
+  ["voxt", "en"],
+  ["voiceink", "en"],
+  ["voxt-llm", "en"],
+  ["wispr-flow", "en"],
+  ["wispr-flow", "zh"],
+  ["voxt-llm", "zh"],
+  ["voiceink", "zh"],
+  ["voxt", "zh"]
+ ]
+}
